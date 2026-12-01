@@ -9,6 +9,11 @@ body {
   font-family: sans-serif;
 }
 
+h1 {
+  font-family: "Open Sans", sans-serif;
+  font-weight: 700;
+}
+
 #prediction-output {
   white-space: pre-line;
 }
