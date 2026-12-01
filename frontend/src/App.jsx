@@ -93,7 +93,7 @@ export default function App() {
 
   return (
     <>
-      <h1>Check Movie Recommendation</h1>
+      <h1>Settled</h1>
       <form id="predict-form" onSubmit={onSubmit}>
         <label>
           User ID: <input ref={userRef} type="number" id="user_id" defaultValue="2747" required />
