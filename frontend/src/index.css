@@ -1,6 +1,10 @@
+html,
+body {
+  background: gold;
+}
+
 body {
   margin: 1.5rem;
-  background: #fff;
   color: #111;
   font-family: sans-serif;
 }
