@@ -6,14 +6,17 @@
   <title>movies</title>
   <style>
     body { margin: 1.5rem; background: #fff; color: #111; font-family: sans-serif; }
-    table { border-collapse: collapse; }
-    th, td { border: 1px solid #ccc; padding: 0.4rem 0.7rem; text-align: left; }
+    #prediction-output { white-space: pre-line; }
   </style>
 </head>
 <body>
-  <h1>movies</h1>
-  <p id="status">Loading…</p>
-  <table id="sample"></table>
+  <h1>Check Movie Recommendation</h1>
+  <form id="predict-form">
+    <label>User ID: <input type="number" id="user_id" value="2747" required></label>
+    <label>Movie ID: <input type="number" id="movie_id" value="3175" required></label>
+    <button type="submit">Predict</button>
+  </form>
+  <p id="prediction-output"></p>
   <script src="/static/app.js"></script>
 </body>
 </html>
