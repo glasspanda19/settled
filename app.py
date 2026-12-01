@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Settled genre ratings app for Railway.
-
-Serves the home page and GET /api/genre-ratings from the Postgres database
-named by DATABASE_URL. Railway injects that variable; a local run falls
-back to .env. Sample data is never substituted for a database failure.
-"""
+"""Flask app: one page and a three-row sample from the movies table."""
 
 from __future__ import annotations
 
@@ -12,22 +7,16 @@ import os
 from pathlib import Path
 
 import psycopg2
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, jsonify, render_template
 
 ROOT = Path(__file__).resolve().parent
 
-GENRES_SQL = "SELECT name FROM genres ORDER BY name"
-
-RATINGS_SQL = """
-SELECT g.name AS genre,
-       AVG(r.rating) AS average_rating,
-       COUNT(r.rating) AS rating_count
-FROM genres g
-LEFT JOIN movie_genres mg ON mg.genre_id = g.genre_id
-LEFT JOIN ratings r ON r.movie_id = mg.movie_id
-{where}
-GROUP BY g.genre_id, g.name
-ORDER BY g.name
+# Three columns, three rows, from one table.
+SAMPLE_SQL = """
+SELECT movie_id, title, year
+FROM movies
+ORDER BY movie_id
+LIMIT 3
 """
 
 app = Flask(__name__)
@@ -51,28 +40,14 @@ def database_url() -> str:
     raise RuntimeError("DATABASE_URL is not configured")
 
 
-def genre_payload(genre: str | None) -> dict:
-    where = "WHERE g.name = %s" if genre else ""
-    params = (genre,) if genre else ()
+def movie_sample() -> dict:
     conn = psycopg2.connect(database_url())
     try:
         with conn.cursor() as cur:
-            cur.execute(GENRES_SQL)
-            genres = [row[0] for row in cur.fetchall()]
-            cur.execute(RATINGS_SQL.format(where=where), params)
-            items = []
-            for name, average, count in cur.fetchall():
-                count = int(count)
-                items.append(
-                    {
-                        "genre": name,
-                        "average_rating": None
-                        if count == 0 or average is None
-                        else float(average),
-                        "rating_count": count,
-                    }
-                )
-        return {"mode": "database", "genres": genres, "items": items}
+            cur.execute(SAMPLE_SQL)
+            columns = [desc[0] for desc in cur.description]
+            rows = [list(row) for row in cur.fetchall()]
+        return {"table": "movies", "columns": columns, "rows": rows}
     finally:
         conn.close()
 
@@ -82,11 +57,10 @@ def index():
     return render_template("index.html")
 
 
-@app.get("/api/genre-ratings")
-def genre_ratings():
-    genre = request.args.get("genre", "").strip() or None
+@app.get("/api/sample")
+def sample():
     try:
-        return jsonify(genre_payload(genre))
+        return jsonify(movie_sample())
     except Exception:
         return jsonify({"error": "Database unavailable"}), 500
 
