@@ -7,12 +7,13 @@ import os
 from pathlib import Path
 
 import psycopg2
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, jsonify, request, send_from_directory
 
 from model.rating_model import smooth_mean
 from model.recommender_rules import decide
 
 ROOT = Path(__file__).resolve().parent
+DIST = ROOT / "frontend" / "dist"
 
 SAMPLE_SQL = """
 SELECT movie_id, title, year
@@ -89,7 +90,12 @@ def movie_sample() -> dict:
 
 @app.get("/")
 def index():
-    return render_template("index.html")
+    return send_from_directory(DIST, "index.html")
+
+
+@app.get("/assets/<path:filename>")
+def frontend_assets(filename):
+    return send_from_directory(DIST / "assets", filename)
 
 
 @app.get("/api/ids")

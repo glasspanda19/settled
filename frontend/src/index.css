@@ -1,0 +1,10 @@
+body {
+  margin: 1.5rem;
+  background: #fff;
+  color: #111;
+  font-family: sans-serif;
+}
+
+#prediction-output {
+  white-space: pre-line;
+}
