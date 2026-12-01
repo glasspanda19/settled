@@ -15,10 +15,19 @@ function formatPrediction(data) {
   ].join("\n");
 }
 
+function formatSuggestion(movie) {
+  const genre = movie.genre || "none";
+  const score = Number(movie.score).toFixed(1);
+  const rated = movie.already_rated ? " already rated" : "";
+  return `${movie.title}, ${movie.year}, ${genre}, ${score}${rated}`;
+}
+
 export default function App() {
   const userRef = useRef(null);
   const movieRef = useRef(null);
   const [output, setOutput] = useState("");
+  const [suggestions, setSuggestions] = useState([]);
+  const [suggestionMessage, setSuggestionMessage] = useState("");
 
   useEffect(() => {
     let unbindUser = () => {};
@@ -59,6 +68,29 @@ export default function App() {
     }
   }
 
+  async function onSuggest() {
+    const userId = userRef.current.value.trim();
+    if (!/^-?\d+$/.test(userId)) {
+      setSuggestions([]);
+      setSuggestionMessage("Enter a valid integer user_id");
+      return;
+    }
+    try {
+      const response = await fetch(`/api/suggestions?user_id=${encodeURIComponent(userId)}`);
+      const data = await response.json();
+      if (!response.ok || data.error) {
+        setSuggestions([]);
+        setSuggestionMessage(data.error || "Could not load the suggestions.");
+        return;
+      }
+      setSuggestionMessage("");
+      setSuggestions(data.suggestions || []);
+    } catch {
+      setSuggestions([]);
+      setSuggestionMessage("Could not load the suggestions.");
+    }
+  }
+
   return (
     <>
       <h1>Check Movie Recommendation</h1>
@@ -69,9 +101,20 @@ export default function App() {
         <label>
           Movie ID: <input ref={movieRef} type="number" id="movie_id" defaultValue="3175" required />
         </label>{" "}
-        <button type="submit">Predict</button>
+        <button type="submit">Predict</button>{" "}
+        <button type="button" onClick={onSuggest}>Suggest</button>
       </form>
       <p id="prediction-output">{output}</p>
+      <div id="suggestion-output">
+        {suggestionMessage ? <p>{suggestionMessage}</p> : null}
+        {suggestions.length > 0 ? (
+          <ol>
+            {suggestions.map((movie) => (
+              <li key={movie.movie_id}>{formatSuggestion(movie)}</li>
+            ))}
+          </ol>
+        ) : null}
+      </div>
     </>
   );
 }
