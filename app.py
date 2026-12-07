@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Flask app: one page, three-row sample, and v1 movie rating prediction."""
+"""Flask app: one page, three-row sample, and v2 movie rating prediction."""
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 
 import psycopg2
 from flask import Flask, jsonify, request, send_from_directory
 
-from model.rating_model import smooth_mean
+from model.rating_model import mean_of_smooths, smooth_mean
 from model.recommender_rules import decide
 
 ROOT = Path(__file__).resolve().parent
@@ -22,46 +23,8 @@ ORDER BY movie_id
 LIMIT 3
 """
 
-STATS_SQL = """
-WITH primary_genre AS (
-    SELECT MIN(genre_id) AS genre_id
-    FROM movie_genres
-    WHERE movie_id = %s
-)
-SELECT
-    (SELECT title FROM movies WHERE movie_id = %s) AS title,
-    (SELECT year FROM movies WHERE movie_id = %s) AS year,
-    (
-        SELECT name FROM genres
-        WHERE genre_id = (SELECT genre_id FROM primary_genre)
-    ) AS genre,
-    (SELECT COUNT(*) FROM ratings WHERE user_id = %s) AS user_cnt,
-    (SELECT COALESCE(SUM(rating), 0) FROM ratings WHERE user_id = %s) AS user_sum,
-    (SELECT COUNT(*) FROM ratings WHERE movie_id = %s) AS movie_cnt,
-    (SELECT COALESCE(SUM(rating), 0) FROM ratings WHERE movie_id = %s) AS movie_sum,
-    (
-        SELECT COUNT(DISTINCT r.movie_id)
-        FROM ratings r
-        JOIN movie_genres mg ON r.movie_id = mg.movie_id
-        WHERE r.user_id = %s
-          AND mg.genre_id = (SELECT genre_id FROM primary_genre)
-    ) AS genre_cnt,
-    (
-        SELECT COALESCE(SUM(r.rating), 0)
-        FROM ratings r
-        JOIN movie_genres mg ON r.movie_id = mg.movie_id
-        WHERE r.user_id = %s
-          AND mg.genre_id = (SELECT genre_id FROM primary_genre)
-    ) AS genre_sum
-"""
-
-SUGGESTIONS_SQL = """
-WITH primary_genre AS (
-    SELECT movie_id, MIN(genre_id) AS genre_id
-    FROM movie_genres
-    GROUP BY movie_id
-),
-user_stats AS (
+FEATURES_SQL = """
+WITH user_stats AS (
     SELECT COUNT(*) AS user_cnt, COALESCE(SUM(rating), 0) AS user_sum
     FROM ratings
     WHERE user_id = %s
@@ -73,12 +36,89 @@ movie_stats AS (
 ),
 user_genre_stats AS (
     SELECT mg.genre_id,
-           COUNT(DISTINCT r.movie_id) AS genre_cnt,
+           COUNT(*) AS genre_cnt,
            COALESCE(SUM(r.rating), 0) AS genre_sum
     FROM ratings r
-    JOIN movie_genres mg ON r.movie_id = mg.movie_id
+    JOIN movie_genres mg ON mg.movie_id = r.movie_id
     WHERE r.user_id = %s
     GROUP BY mg.genre_id
+),
+genre_aff AS (
+    SELECT mg.movie_id,
+           array_agg(COALESCE(ugs.genre_cnt, 0)) AS genre_cnts,
+           array_agg(COALESCE(ugs.genre_sum, 0)) AS genre_sums
+    FROM movie_genres mg
+    LEFT JOIN user_genre_stats ugs ON ugs.genre_id = mg.genre_id
+    GROUP BY mg.movie_id
+),
+user_director_stats AS (
+    SELECT m.director,
+           COUNT(*) AS director_cnt,
+           COALESCE(SUM(r.rating), 0) AS director_sum
+    FROM ratings r
+    JOIN movies m ON m.movie_id = r.movie_id
+    WHERE r.user_id = %s AND m.director IS NOT NULL
+    GROUP BY m.director
+),
+user_decade_stats AS (
+    SELECT m.year / 10 AS decade,
+           COUNT(*) AS decade_cnt,
+           COALESCE(SUM(r.rating), 0) AS decade_sum
+    FROM ratings r
+    JOIN movies m ON m.movie_id = r.movie_id
+    WHERE r.user_id = %s
+    GROUP BY m.year / 10
+),
+user_actor_stats AS (
+    SELECT btrim(actor_name) AS actor,
+           COUNT(*) AS actor_cnt,
+           COALESCE(SUM(r.rating), 0) AS actor_sum
+    FROM ratings r
+    JOIN movies m ON m.movie_id = r.movie_id
+    CROSS JOIN LATERAL unnest(string_to_array(m.actors, '|')) AS actor_name
+    WHERE r.user_id = %s AND btrim(actor_name) <> ''
+    GROUP BY btrim(actor_name)
+),
+movie_actor_aff AS (
+    SELECT m.movie_id,
+           array_agg(COALESCE(ua.actor_cnt, 0)) AS actor_cnts,
+           array_agg(COALESCE(ua.actor_sum, 0)) AS actor_sums
+    FROM movies m
+    CROSS JOIN LATERAL (
+        SELECT DISTINCT btrim(actor_name) AS actor
+        FROM unnest(string_to_array(m.actors, '|')) AS actor_name
+        WHERE btrim(actor_name) <> ''
+    ) names
+    LEFT JOIN user_actor_stats ua ON ua.actor = names.actor
+    GROUP BY m.movie_id
+),
+user_tag_stats AS (
+    SELECT btrim(tag_name) AS tag,
+           COUNT(*) AS tag_cnt,
+           COALESCE(SUM(r.rating), 0) AS tag_sum
+    FROM ratings r
+    JOIN movies m ON m.movie_id = r.movie_id
+    CROSS JOIN LATERAL unnest(string_to_array(m.tags, '|')) AS tag_name
+    WHERE r.user_id = %s AND btrim(tag_name) <> ''
+    GROUP BY btrim(tag_name)
+),
+movie_tag_aff AS (
+    SELECT m.movie_id,
+           array_agg(COALESCE(ut.tag_cnt, 0)) AS tag_cnts,
+           array_agg(COALESCE(ut.tag_sum, 0)) AS tag_sums
+    FROM movies m
+    CROSS JOIN LATERAL (
+        SELECT DISTINCT btrim(tag_name) AS tag
+        FROM unnest(string_to_array(m.tags, '|')) AS tag_name
+        WHERE btrim(tag_name) <> ''
+    ) names
+    LEFT JOIN user_tag_stats ut ON ut.tag = names.tag
+    GROUP BY m.movie_id
+),
+primary_genre AS (
+    SELECT movie_id, MIN(genre_id) AS genre_id
+    FROM movie_genres
+    GROUP BY movie_id
 ),
 rated AS (
     SELECT movie_id
@@ -94,17 +134,31 @@ SELECT
     us.user_sum,
     COALESCE(ms.movie_cnt, 0) AS movie_cnt,
     COALESCE(ms.movie_sum, 0) AS movie_sum,
-    COALESCE(ugs.genre_cnt, 0) AS genre_cnt,
-    COALESCE(ugs.genre_sum, 0) AS genre_sum,
+    ga.genre_cnts,
+    ga.genre_sums,
+    CASE WHEN m.director IS NULL THEN 0 ELSE COALESCE(ud.director_cnt, 0) END AS director_cnt,
+    CASE WHEN m.director IS NULL THEN 0 ELSE COALESCE(ud.director_sum, 0) END AS director_sum,
+    maa.actor_cnts,
+    maa.actor_sums,
+    COALESCE(udec.decade_cnt, 0) AS decade_cnt,
+    COALESCE(udec.decade_sum, 0) AS decade_sum,
+    mta.tag_cnts,
+    mta.tag_sums,
     (rt.movie_id IS NOT NULL) AS already_rated
 FROM movies m
 CROSS JOIN user_stats us
+LEFT JOIN movie_stats ms ON ms.movie_id = m.movie_id
+LEFT JOIN genre_aff ga ON ga.movie_id = m.movie_id
+LEFT JOIN user_director_stats ud ON ud.director = m.director
+LEFT JOIN movie_actor_aff maa ON maa.movie_id = m.movie_id
+LEFT JOIN user_decade_stats udec ON udec.decade = m.year / 10
+LEFT JOIN movie_tag_aff mta ON mta.movie_id = m.movie_id
 LEFT JOIN primary_genre pg ON pg.movie_id = m.movie_id
 LEFT JOIN genres g ON g.genre_id = pg.genre_id
-LEFT JOIN movie_stats ms ON ms.movie_id = m.movie_id
-LEFT JOIN user_genre_stats ugs ON ugs.genre_id = pg.genre_id
 LEFT JOIN rated rt ON rt.movie_id = m.movie_id
 """
+
+PREDICT_SQL = FEATURES_SQL + "\nWHERE m.movie_id = %s"
 
 app = Flask(__name__)
 
@@ -175,6 +229,40 @@ def sample():
         return jsonify({"error": "Database unavailable"}), 500
 
 
+def prediction_inputs(row) -> dict[str, float]:
+    (
+        _movie_id,
+        _title,
+        _year,
+        _genre,
+        user_cnt,
+        user_sum,
+        movie_cnt,
+        movie_sum,
+        genre_cnts,
+        genre_sums,
+        director_cnt,
+        director_sum,
+        actor_cnts,
+        actor_sums,
+        decade_cnt,
+        decade_sum,
+        tag_cnts,
+        tag_sums,
+        _already_rated,
+    ) = row
+    return {
+        "user_mean": smooth_mean(float(user_sum), int(user_cnt)),
+        "movie_mean": smooth_mean(float(movie_sum), int(movie_cnt)),
+        "user_all_genres": mean_of_smooths(genre_cnts, genre_sums),
+        "user_director": smooth_mean(float(director_sum), int(director_cnt)),
+        "user_actors": mean_of_smooths(actor_cnts, actor_sums),
+        "user_decade": smooth_mean(float(decade_sum), int(decade_cnt)),
+        "user_tags": mean_of_smooths(tag_cnts, tag_sums),
+        "log_movie_count": math.log1p(int(movie_cnt)),
+    }
+
+
 @app.post("/api/predict")
 def predict():
     payload = request.get_json(silent=True) or {}
@@ -187,10 +275,7 @@ def predict():
     conn = psycopg2.connect(database_url())
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                STATS_SQL,
-                (movie_id, movie_id, movie_id, user_id, user_id, movie_id, movie_id, user_id, user_id),
-            )
+            cur.execute(PREDICT_SQL, (user_id,) * 7 + (movie_id,))
             row = cur.fetchone()
     finally:
         conn.close()
@@ -198,21 +283,16 @@ def predict():
     if not row or row[0] is None:
         return jsonify({"error": f"Movie ID {movie_id} not found"}), 404
 
-    title, year, genre, u_cnt, u_sum, m_cnt, m_sum, g_cnt, g_sum = row
-    user_mean = smooth_mean(float(u_sum), int(u_cnt))
-    movie_mean = smooth_mean(float(m_sum), int(m_cnt))
-    user_genre_mean = smooth_mean(float(g_sum), int(g_cnt))
-
-    score, action = decide(user_mean, movie_mean, user_genre_mean)
+    _movie_id, title, year, genre, *_rest = row
+    inputs = prediction_inputs(row)
+    score, action = decide(**inputs)
     return jsonify({
         "user_id": user_id,
         "movie_id": movie_id,
         "title": title,
         "year": year,
         "genre": genre,
-        "user_mean": user_mean,
-        "movie_mean": movie_mean,
-        "user_genre_mean": user_genre_mean,
+        **inputs,
         "predicted_stars": score,
         "decision": action,
     })
@@ -232,7 +312,7 @@ def suggestions():
         conn = psycopg2.connect(database_url())
         try:
             with conn.cursor() as cur:
-                cur.execute(SUGGESTIONS_SQL, (user_id, user_id, user_id))
+                cur.execute(FEATURES_SQL, (user_id,) * 7)
                 rows = cur.fetchall()
         finally:
             conn.close()
@@ -240,11 +320,10 @@ def suggestions():
         return jsonify({"error": "Database unavailable"}), 500
 
     ranked = []
-    for movie_id, title, year, genre, u_cnt, u_sum, m_cnt, m_sum, g_cnt, g_sum, already_rated in rows:
-        user_mean = smooth_mean(float(u_sum), int(u_cnt))
-        movie_mean = smooth_mean(float(m_sum), int(m_cnt))
-        user_genre_mean = smooth_mean(float(g_sum), int(g_cnt))
-        stars, _action = decide(user_mean, movie_mean, user_genre_mean)
+    for row in rows:
+        movie_id, title, year, genre = row[0], row[1], row[2], row[3]
+        already_rated = row[-1]
+        stars, _action = decide(**prediction_inputs(row))
         score = float(f"{(stars / 5) * 100:.1f}")
         ranked.append({
             "movie_id": movie_id,

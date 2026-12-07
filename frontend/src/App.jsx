@@ -10,7 +10,12 @@ function formatPrediction(data) {
     `year: ${data.year}`,
     line("user_mean", data.user_mean),
     line("movie_mean", data.movie_mean),
-    line("user_genre_mean", data.user_genre_mean),
+    line("user_all_genres", data.user_all_genres),
+    line("user_director", data.user_director),
+    line("user_actors", data.user_actors),
+    line("user_decade", data.user_decade),
+    line("user_tags", data.user_tags),
+    line("log_movie_count", data.log_movie_count),
     `${Number(data.predicted_stars).toFixed(2)} stars -> ${data.decision}`,
   ].join("\n");
 }

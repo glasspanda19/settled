@@ -1,21 +1,54 @@
-INTERCEPT = -2.65702852
-COEF_USER = 0.37376052
-COEF_MOVIE = 0.86572794
-COEF_GENRE = 0.50338781
+# V2 ridge equation from model_v2.py.
+# Lambda 3162.28, interaction term off, prior from the 70% training split.
+# yhat = clip(intercept + coefficients · features, 1, 5)
+
+INTERCEPT = -7.424801
+COEF_USER = -0.267871
+COEF_MOVIE = 0.747376
+COEF_ALL_GENRES = 0.607282
+COEF_DIRECTOR = 0.324278
+COEF_ACTORS = 0.602919
+COEF_DECADE = 0.343657
+COEF_TAGS = 0.642937
+COEF_LOG_MOVIE_COUNT = 0.043349
 
 PRIOR_COUNT = 5
-GLOBAL_PRIOR = 3.582821
+GLOBAL_PRIOR = 3.581845
 
 
 def smooth_mean(rating_sum: float, rating_count: int, prior: float = GLOBAL_PRIOR) -> float:
     return (rating_sum + PRIOR_COUNT * prior) / (rating_count + PRIOR_COUNT)
 
 
-def predict_rating(user_mean: float, movie_mean: float, user_genre_mean: float) -> float:
+def mean_of_smooths(counts, sums) -> float:
+    """Average of per-name smoothed means. No names falls back to the prior."""
+    if not counts:
+        return smooth_mean(0.0, 0)
+    total = 0.0
+    for count, rating_sum in zip(counts, sums):
+        total += smooth_mean(float(rating_sum), int(count))
+    return total / len(counts)
+
+
+def predict_rating(
+    user_mean: float,
+    movie_mean: float,
+    user_all_genres: float,
+    user_director: float,
+    user_actors: float,
+    user_decade: float,
+    user_tags: float,
+    log_movie_count: float,
+) -> float:
     raw = (
         INTERCEPT
         + COEF_USER * user_mean
         + COEF_MOVIE * movie_mean
-        + COEF_GENRE * user_genre_mean
+        + COEF_ALL_GENRES * user_all_genres
+        + COEF_DIRECTOR * user_director
+        + COEF_ACTORS * user_actors
+        + COEF_DECADE * user_decade
+        + COEF_TAGS * user_tags
+        + COEF_LOG_MOVIE_COUNT * log_movie_count
     )
     return max(1.0, min(5.0, raw))
