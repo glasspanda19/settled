@@ -20,13 +20,13 @@ def smooth_mean(rating_sum: float, rating_count: int, prior: float = GLOBAL_PRIO
     return (rating_sum + PRIOR_COUNT * prior) / (rating_count + PRIOR_COUNT)
 
 
-def mean_of_smooths(counts, sums) -> float:
+def mean_of_smooths(counts, sums, prior: float = GLOBAL_PRIOR) -> float:
     """Average of per-name smoothed means. No names falls back to the prior."""
     if not counts:
-        return smooth_mean(0.0, 0)
+        return smooth_mean(0.0, 0, prior)
     total = 0.0
     for count, rating_sum in zip(counts, sums):
-        total += smooth_mean(float(rating_sum), int(count))
+        total += smooth_mean(float(rating_sum), int(count), prior)
     return total / len(counts)
 
 
