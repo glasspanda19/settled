@@ -16,9 +16,9 @@ Terminal 2:
 cd frontend && npm install && npm run dev
 ```
 
-Open the URL Vite prints. The dev server proxies `/api` to Flask at `http://127.0.0.1:5001`.
+Open the URL Vite prints. The dev server proxies `/api` to Flask at `http://127.0.0.1:5000`.
 
-Start the backend with `PORT=5001 python3 app.py`. Port 5000 is often taken by macOS AirPlay Receiver. To proxy somewhere else, set `API_PROXY_TARGET` when starting Vite.
+`python3 app.py` listens on port 5000. To use another port, set `PORT` for Flask and `API_PROXY_TARGET` when starting Vite.
 
 ## Production
 

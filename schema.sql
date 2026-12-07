@@ -40,10 +40,23 @@ CREATE TABLE users (
 );
 
 -- Title is stored without the trailing "(YYYY)"; year is extracted.
+-- Director, actors, country, locations, and tags are pipe-separated
+-- lists from the HetRec enrichment. Rotten Tomatoes scores are blank
+-- when the source value was missing or zero.
 CREATE TABLE movies (
     movie_id INTEGER PRIMARY KEY,
     title TEXT NOT NULL,
-    year INTEGER NOT NULL CHECK (year BETWEEN 1870 AND 2100)
+    year INTEGER NOT NULL CHECK (year BETWEEN 1870 AND 2100),
+    imdb_id TEXT,
+    director TEXT,
+    actors TEXT,
+    country TEXT,
+    locations TEXT,
+    tags TEXT,
+    rt_all_critics_rating NUMERIC,
+    rt_all_critics_score INTEGER,
+    rt_audience_rating NUMERIC,
+    rt_audience_score INTEGER
 );
 
 CREATE TABLE movie_genres (
