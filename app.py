@@ -144,6 +144,7 @@ SELECT
     COALESCE(udec.decade_sum, 0) AS decade_sum,
     mta.tag_cnts,
     mta.tag_sums,
+    m.country,
     (rt.movie_id IS NOT NULL) AS already_rated
 FROM movies m
 CROSS JOIN user_stats us
@@ -157,8 +158,6 @@ LEFT JOIN primary_genre pg ON pg.movie_id = m.movie_id
 LEFT JOIN genres g ON g.genre_id = pg.genre_id
 LEFT JOIN rated rt ON rt.movie_id = m.movie_id
 """
-
-PREDICT_SQL = FEATURES_SQL + "\nWHERE m.movie_id = %s"
 
 app = Flask(__name__)
 
@@ -249,6 +248,7 @@ def prediction_inputs(row) -> dict[str, float]:
         decade_sum,
         tag_cnts,
         tag_sums,
+        _country,
         _already_rated,
     ) = row
     return {
@@ -263,85 +263,323 @@ def prediction_inputs(row) -> dict[str, float]:
     }
 
 
-@app.post("/api/predict")
-def predict():
+ERA_RANGES = {
+    "1990s": (1990, 2000),
+    "1980s": (1980, 1989),
+    "1970s": (1970, 1979),
+    "classic": (1870, 1969),
+}
+ENGLISH_COUNTRIES = {"USA", "UK", "Canada", "Australia", "Ireland", "New Zealand"}
+LIGHT_GENRES = {"Comedy", "Animation", "Children's", "Romance", "Musical"}
+DARK_GENRES = {"Horror", "Thriller", "Film-Noir", "Crime", "War"}
+EASY_GENRES = {"Action", "Comedy", "Adventure", "Children's"}
+MIND_GENRES = {"Mystery", "Sci-Fi", "Film-Noir", "Thriller"}
+CRITIC_SHIFT = {"easy": 0.4, "balanced": 0.0, "tough": -0.5}
+
+MOVIE_GENRES_SQL = """
+SELECT mg.movie_id, array_agg(g.name)
+FROM movie_genres mg
+JOIN genres g ON g.genre_id = mg.genre_id
+GROUP BY mg.movie_id
+"""
+
+
+def parse_user_id(raw: str) -> int:
+    user_id = int(raw)
+    if str(user_id) != raw.strip():
+        raise ValueError
+    return user_id
+
+
+def group_score(stars: list[float]) -> tuple[float, float, float, bool]:
+    """Average member predictions, then penalize a movie anyone would rate under 3."""
+    average = sum(stars) / len(stars)
+    lowest = min(stars)
+    penalized = lowest < 3.0
+    adjusted = max(1.0, average - (3.0 - lowest)) if penalized else average
+    return average, lowest, adjusted, penalized
+
+
+def text_list(value, limit: int) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    chosen = []
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        name = item.strip()
+        if name and name not in chosen:
+            chosen.append(name)
+        if len(chosen) >= limit:
+            break
+    return chosen
+
+
+def year_allowed(year: int, eras: list[str]) -> bool:
+    if not eras:
+        return True
+    for era in eras:
+        bounds = ERA_RANGES.get(era)
+        if bounds and bounds[0] <= int(year) <= bounds[1]:
+            return True
+    return False
+
+
+def session_shift(genres: set[str], movie_count: int, survey: dict, loved_genres: set[str], liked_genres: set[str]) -> tuple[float, list[str]]:
+    notes = []
+    shift = CRITIC_SHIFT.get(survey["critic"], 0.0)
+    if shift > 0:
+        notes.append("easy-to-please adjustment")
+    elif shift < 0:
+        notes.append("tough-critic adjustment")
+
+    if survey["top_genres"] & genres:
+        shift += 0.3
+        notes.append("matches a genre picked for tonight")
+
+    tone = survey["tone"]
+    if tone == "light" and genres & LIGHT_GENRES:
+        shift += 0.25
+        notes.append("light mood")
+    elif tone == "light" and genres & DARK_GENRES:
+        shift -= 0.25
+    elif tone == "dark" and genres & DARK_GENRES:
+        shift += 0.25
+        notes.append("dark mood")
+    elif tone == "dark" and genres & LIGHT_GENRES:
+        shift -= 0.25
+
+    pace = survey["pace"]
+    if pace == "easy" and genres & EASY_GENRES:
+        shift += 0.2
+        notes.append("easy watch")
+    elif pace == "easy" and genres & MIND_GENRES:
+        shift -= 0.2
+    elif pace == "mind" and genres & MIND_GENRES:
+        shift += 0.2
+        notes.append("mind-bending")
+    elif pace == "mind" and genres & EASY_GENRES:
+        shift -= 0.2
+
+    if survey["scale"] == "blockbuster" and movie_count >= 200:
+        shift += 0.2
+        notes.append("widely rated")
+    elif survey["scale"] == "blockbuster" and movie_count < 50:
+        shift -= 0.2
+    elif survey["scale"] == "indie" and movie_count < 50:
+        shift += 0.2
+        notes.append("less widely rated")
+    elif survey["scale"] == "indie" and movie_count >= 200:
+        shift -= 0.2
+
+    if genres & loved_genres:
+        shift += 0.35
+        notes.append("similar to a movie you loved")
+    elif genres & liked_genres:
+        shift += 0.15
+        notes.append("similar to a movie you liked")
+    return shift, notes
+
+
+def read_survey(payload: dict) -> dict:
+    critic = payload.get("critic", "balanced")
+    if critic not in CRITIC_SHIFT:
+        critic = "balanced"
+    tone = payload.get("tone", "either")
+    pace = payload.get("pace", "either")
+    scale = payload.get("scale", "either")
+    return {
+        "veto_genres": set(text_list(payload.get("veto_genres"), 3)),
+        "top_genres": set(text_list(payload.get("top_genres"), 3)),
+        "eras": [era for era in text_list(payload.get("eras"), 4) if era in ERA_RANGES],
+        "english_only": bool(payload.get("english_only")),
+        "critic": critic,
+        "tone": tone if tone in {"light", "dark", "either"} else "either",
+        "pace": pace if pace in {"easy", "mind", "either"} else "either",
+        "scale": scale if scale in {"blockbuster", "indie", "either"} else "either",
+        "seen_ids": set(),
+        "loved_ids": set(),
+        "liked_ids": set(),
+    }
+
+
+def anchor_sets(payload: dict, survey: dict) -> None:
+    anchors = payload.get("anchors")
+    if not isinstance(anchors, list):
+        return
+    for item in anchors:
+        if not isinstance(item, dict):
+            continue
+        try:
+            movie_id = int(item.get("movie_id"))
+        except (TypeError, ValueError):
+            continue
+        rating = item.get("rating")
+        if rating in {"loved", "liked", "meh"}:
+            survey["seen_ids"].add(movie_id)
+        if rating == "loved":
+            survey["loved_ids"].add(movie_id)
+        elif rating == "liked":
+            survey["liked_ids"].add(movie_id)
+
+
+@app.get("/api/genres")
+def genres():
+    try:
+        conn = psycopg2.connect(database_url())
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT name FROM genres ORDER BY name")
+                names = [row[0] for row in cur.fetchall()]
+        finally:
+            conn.close()
+    except Exception:
+        return jsonify({"error": "Database unavailable"}), 500
+    return jsonify({"genres": names})
+
+
+@app.post("/api/suggestions")
+def suggestions():
     payload = request.get_json(silent=True) or {}
     try:
-        user_id = int(payload["user_id"])
-        movie_id = int(payload["movie_id"])
-    except (KeyError, TypeError, ValueError):
-        return jsonify({"error": "Enter valid integer user_id and movie_id"}), 400
+        user_ids = [parse_user_id(str(payload.get("user_id", "")))]
+    except (TypeError, ValueError):
+        return jsonify({"error": "Enter a valid integer user_id"}), 400
 
-    conn = psycopg2.connect(database_url())
+    host = read_survey(payload)
+    anchor_sets(payload, host)
+    surveys = [host]
+    group = payload.get("group", [])
+    if group is None:
+        group = []
+    if not isinstance(group, list):
+        return jsonify({"error": "Enter a valid integer user_id"}), 400
     try:
-        with conn.cursor() as cur:
-            cur.execute(PREDICT_SQL, (user_id,) * 7 + (movie_id,))
-            row = cur.fetchone()
-    finally:
-        conn.close()
-
-    if not row or row[0] is None:
-        return jsonify({"error": f"Movie ID {movie_id} not found"}), 404
-
-    _movie_id, title, year, genre, *_rest = row
-    inputs = prediction_inputs(row)
-    score, action = decide(**inputs)
-    return jsonify({
-        "user_id": user_id,
-        "movie_id": movie_id,
-        "title": title,
-        "year": year,
-        "genre": genre,
-        **inputs,
-        "predicted_stars": score,
-        "decision": action,
-    })
-
-
-@app.get("/api/suggestions")
-def suggestions():
-    raw_user_id = request.args.get("user_id", "")
-    try:
-        user_id = int(raw_user_id)
-        if str(user_id) != raw_user_id.strip():
-            raise ValueError
+        for member in group:
+            if not isinstance(member, dict):
+                raise ValueError
+            member_id = parse_user_id(str(member.get("user_id", "")).strip())
+            if member_id in user_ids:
+                continue
+            user_ids.append(member_id)
+            personal = read_survey({
+                "veto_genres": member.get("veto_genres"),
+                "top_genres": member.get("top_genres"),
+                "critic": member.get("critic", "balanced"),
+                "eras": host["eras"],
+                "english_only": host["english_only"],
+                "tone": host["tone"],
+                "pace": host["pace"],
+                "scale": host["scale"],
+            })
+            anchor_sets(member, personal)
+            surveys.append(personal)
     except (TypeError, ValueError):
         return jsonify({"error": "Enter a valid integer user_id"}), 400
 
     try:
         conn = psycopg2.connect(database_url())
         try:
+            member_rows = []
             with conn.cursor() as cur:
-                cur.execute(FEATURES_SQL, (user_id,) * 7)
-                rows = cur.fetchall()
+                cur.execute(MOVIE_GENRES_SQL)
+                genres_by_movie = {row[0]: set(row[1] or []) for row in cur.fetchall()}
+                for user_id in user_ids:
+                    cur.execute(FEATURES_SQL, (user_id,) * 7)
+                    member_rows.append(cur.fetchall())
         finally:
             conn.close()
     except Exception:
         return jsonify({"error": "Database unavailable"}), 500
 
+    def genre_names(movie_ids: set[int]) -> set[str]:
+        names = set()
+        for movie_id in movie_ids:
+            names.update(genres_by_movie.get(movie_id, set()))
+        return names
+
+    profiles = []
+    all_vetoes = set()
+    all_seen = set()
+    for survey in surveys:
+        profiles.append({
+            "survey": survey,
+            "loved_genres": genre_names(survey["loved_ids"]),
+            "liked_genres": genre_names(survey["liked_ids"]),
+        })
+        all_vetoes.update(survey["veto_genres"])
+        all_seen.update(survey["seen_ids"])
+
+    by_movie: dict[int, dict] = {}
+    for rows, profile in zip(member_rows, profiles):
+        survey = profile["survey"]
+        for row in rows:
+            movie_id, title, year, genre = row[0], row[1], row[2], row[3]
+            movie_genres = set(genres_by_movie.get(movie_id, set()))
+            if genre:
+                movie_genres.add(genre)
+            country = row[-2]
+            if all_vetoes & movie_genres:
+                continue
+            if not year_allowed(year, host["eras"]):
+                continue
+            if host["english_only"] and country not in ENGLISH_COUNTRIES:
+                continue
+            if movie_id in all_seen:
+                continue
+            stars, _action = decide(**prediction_inputs(row))
+            shift, notes = session_shift(
+                movie_genres,
+                int(row[6]),
+                survey,
+                profile["loved_genres"],
+                profile["liked_genres"],
+            )
+            stars = max(1.0, min(5.0, stars + shift))
+            entry = by_movie.setdefault(movie_id, {
+                "movie_id": movie_id,
+                "title": title,
+                "year": year,
+                "genre": genre,
+                "stars": [],
+                "notes": [],
+                "already_rated": False,
+            })
+            entry["stars"].append(stars)
+            for note in notes:
+                if note not in entry["notes"]:
+                    entry["notes"].append(note)
+            entry["already_rated"] = entry["already_rated"] or bool(row[-1])
+
     ranked = []
-    for row in rows:
-        movie_id, title, year, genre = row[0], row[1], row[2], row[3]
-        already_rated = row[-1]
-        stars, _action = decide(**prediction_inputs(row))
-        score = float(f"{(stars / 5) * 100:.1f}")
+    for entry in by_movie.values():
+        if entry["already_rated"] or len(entry["stars"]) != len(user_ids):
+            continue
+        average, lowest, adjusted, penalized = group_score(entry["stars"])
+        genre = entry["genre"] or "no listed genre"
+        explanation = f"{genre}. Group average {average:.2f} stars, lowest {lowest:.2f}."
+        if entry["notes"]:
+            explanation += " " + "; ".join(entry["notes"]).capitalize() + "."
+        if penalized:
+            explanation += " Penalized because someone would rate it under 3."
         ranked.append({
-            "movie_id": movie_id,
-            "title": title,
-            "year": year,
-            "genre": genre,
-            "score": score,
-            "already_rated": bool(already_rated),
-            "_stars": stars,
+            "movie_id": entry["movie_id"],
+            "title": entry["title"],
+            "year": entry["year"],
+            "genre": entry["genre"],
+            "score": float(f"{(adjusted / 5) * 100:.1f}"),
+            "already_rated": False,
+            "group_average": float(f"{average:.2f}"),
+            "lowest": float(f"{lowest:.2f}"),
+            "explanation": explanation,
         })
 
     ranked.sort(key=lambda item: (-item["score"], item["movie_id"]))
-    suggestions_out = []
-    for item in ranked[:5]:
-        item.pop("_stars")
-        suggestions_out.append(item)
-
-    return jsonify({"user_id": user_id, "suggestions": suggestions_out})
+    return jsonify({
+        "user_id": user_ids[0],
+        "user_ids": user_ids,
+        "suggestions": ranked[:10],
+    })
 
 
 if __name__ == "__main__":
