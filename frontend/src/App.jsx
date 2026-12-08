@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { bindIdSelector } from "./bindIdSelector.js";
 
 const ERAS = [
   { id: "2020s", label: "2020s" },
@@ -196,6 +195,38 @@ function PeopleSearch({ selected, onChange }) {
   );
 }
 
+function TasteFields({
+  prefix,
+  genres,
+  vetoes,
+  onVeto,
+  tops,
+  onTop,
+  critic,
+  onCritic,
+  people,
+  onPeople,
+  history,
+  onHistory,
+  anchors,
+  onRate,
+}) {
+  return (
+    <>
+      <p className="hint">Pick up to 3 genres to veto.</p>
+      <GenreChecks genres={genres} selected={vetoes} prefix={`${prefix}-veto`} onToggle={onVeto} />
+      <p className="hint">Pick up to 3 genres you want.</p>
+      <GenreChecks genres={genres} selected={tops} prefix={`${prefix}-top`} onToggle={onTop} />
+      <p className="hint">How generous are you with star ratings?</p>
+      <CriticPicker value={critic} onChange={onCritic} />
+      <PeopleSearch selected={people} onChange={onPeople} />
+      <CsvImport history={history} onLoad={onHistory} />
+      <p className="hint">Loved, liked, or meh. Haven't seen leaves the movie out of your profile.</p>
+      <AnchorChoices anchors={anchors} onRate={onRate} />
+    </>
+  );
+}
+
 function CsvImport({ history, onLoad }) {
   return (
     <label className="file">
@@ -217,7 +248,6 @@ function CsvImport({ history, onLoad }) {
 }
 
 export default function App() {
-  const userRef = useRef(null);
   const memberKey = useRef(1);
   const [genres, setGenres] = useState([]);
   const [group, setGroup] = useState([]);
@@ -236,18 +266,11 @@ export default function App() {
   const [watchMessage, setWatchMessage] = useState("");
   const [suggestionMessage, setSuggestionMessage] = useState("");
   const [loading, setLoading] = useState(false);
+  const [guestId, setGuestId] = useState(null);
+  const [page, setPage] = useState("you");
 
   useEffect(() => {
-    let unbindUser = () => {};
     let cancelled = false;
-
-    fetch("/api/ids")
-      .then((response) => response.json())
-      .then((data) => {
-        if (cancelled) return;
-        unbindUser = bindIdSelector(userRef.current, data.user_ids || []);
-      })
-      .catch(() => {});
 
     fetch("/api/genres")
       .then((response) => response.json())
@@ -258,25 +281,18 @@ export default function App() {
 
     return () => {
       cancelled = true;
-      unbindUser();
     };
   }, []);
 
   async function onSuggest(event) {
     event.preventDefault();
-    const userId = userRef.current.value.trim();
-    if (!/^-?\d+$/.test(userId) || group.some((member) => !/^-?\d+$/.test(member.userId.trim()))) {
-      setSuggestions([]);
-      setSuggestionMessage("Enter a valid integer user_id");
-      return;
-    }
     setLoading(true);
     try {
       const response = await fetch("/api/suggestions", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify({
-          user_id: userId,
+          user_id: guestId,
           veto_genres: vetoes,
           top_genres: tops,
           eras,
@@ -286,7 +302,6 @@ export default function App() {
           people,
           history,
           group: group.map((member) => ({
-            user_id: member.userId.trim(),
             veto_genres: member.vetoes,
             top_genres: member.tops,
             critic: member.critic,
@@ -328,120 +343,7 @@ export default function App() {
       </header>
       <form id="survey-form" className="survey" onSubmit={onSuggest}>
         <fieldset>
-          <legend>Who's watching</legend>
-          <label className="field">
-            Your user ID
-            <input ref={userRef} type="number" id="user_id" defaultValue="2747" required />
-          </label>
-          <div className="row-actions">
-            <button
-              className="ghost"
-              type="button"
-              onClick={() => {
-                const key = memberKey.current;
-                memberKey.current += 1;
-                setGroup((current) => [...current, {
-                  key,
-                  userId: "",
-                  vetoes: [],
-                  tops: [],
-                  critic: "balanced",
-                  anchors: {},
-                  people: [],
-                  history: [],
-                }]);
-              }}
-            >
-              Add group member
-            </button>
-          </div>
-          {group.map((member, index) => (
-            <div className="member" key={member.key}>
-              <div className="member-head">
-                <label className="field">
-                  Person {index + 2} user ID
-                  <input
-                    type="number"
-                    value={member.userId}
-                    onChange={(event) => {
-                      const userId = event.target.value;
-                      setGroup((current) => current.map((item) => (
-                        item.key === member.key ? { ...item, userId } : item
-                      )));
-                    }}
-                    required
-                  />
-                </label>
-                <button
-                  className="ghost"
-                  type="button"
-                  onClick={() => setGroup((current) => current.filter((item) => item.key !== member.key))}
-                >
-                  Remove
-                </button>
-              </div>
-              <p className="hint">Genres they refuse tonight, up to 3.</p>
-              <GenreChecks
-                genres={genres}
-                selected={member.vetoes}
-                prefix={`member-${member.key}-veto`}
-                onToggle={(genre) => setGroup((current) => current.map((item) => (
-                  item.key === member.key
-                    ? { ...item, vetoes: toggleLimited(item.vetoes, genre, 3) }
-                    : item
-                )))}
-              />
-              <p className="hint">Genres they want tonight, up to 3.</p>
-              <GenreChecks
-                genres={genres}
-                selected={member.tops}
-                prefix={`member-${member.key}-top`}
-                onToggle={(genre) => setGroup((current) => current.map((item) => (
-                  item.key === member.key
-                    ? { ...item, tops: toggleLimited(item.tops, genre, 3) }
-                    : item
-                )))}
-              />
-              <p className="hint">How generous are they with star ratings?</p>
-              <CriticPicker
-                value={member.critic}
-                onChange={(next) => setGroup((current) => current.map((item) => (
-                  item.key === member.key ? { ...item, critic: next } : item
-                )))}
-              />
-              <PeopleSearch
-                selected={member.people || []}
-                onChange={(next) => setGroup((current) => current.map((item) => (
-                  item.key === member.key ? { ...item, people: next } : item
-                )))}
-              />
-              <CsvImport
-                history={member.history || []}
-                onLoad={(rows) => setGroup((current) => current.map((item) => (
-                  item.key === member.key ? { ...item, history: rows } : item
-                )))}
-              />
-              <AnchorChoices
-                anchors={member.anchors}
-                onRate={(movieId, rating) => setGroup((current) => current.map((item) => (
-                  item.key === member.key
-                    ? { ...item, anchors: { ...item.anchors, [movieId]: rating } }
-                    : item
-                )))}
-              />
-            </div>
-          ))}
-        </fieldset>
-
-        <fieldset>
-          <legend>Not tonight</legend>
-          <p className="hint">Pick up to 3 genres to veto.</p>
-          <GenreChecks
-            genres={genres}
-            selected={vetoes}
-            prefix="veto"
-            onToggle={(genre) => setVetoes((current) => toggleLimited(current, genre, 3))}
-          />
+          <legend>For the room</legend>
           <p className="hint">Release era. Leave blank for any year in the catalog (1919–2000).</p>
           <div className="choices">
             {ERAS.map((era) => (
@@ -461,29 +363,117 @@ export default function App() {
           </div>
         </fieldset>
 
-        <fieldset>
-          <legend>Tonight's taste</legend>
-          <p className="hint">Pick up to 3 genres you want.</p>
-          <GenreChecks
-            genres={genres}
-            selected={tops}
-            prefix="top"
-            onToggle={(genre) => setTops((current) => toggleLimited(current, genre, 3))}
-          />
-          <p className="hint">How generous are you with star ratings?</p>
-          <CriticPicker value={critic} onChange={setCritic} />
-          <PeopleSearch selected={people} onChange={setPeople} />
-          <CsvImport history={history} onLoad={setHistory} />
-        </fieldset>
+        <div className="pager" role="tablist" aria-label="People in the room">
+          <button
+            className="pager-tab"
+            type="button"
+            role="tab"
+            aria-selected={page === "you"}
+            onClick={() => setPage("you")}
+          >
+            You
+          </button>
+          {group.map((member, index) => (
+            <button
+              className="pager-tab"
+              type="button"
+              role="tab"
+              key={member.key}
+              aria-selected={page === member.key}
+              onClick={() => setPage(member.key)}
+            >
+              Person {index + 2}
+            </button>
+          ))}
+          <button
+            className="ghost"
+            type="button"
+            onClick={() => {
+              const key = memberKey.current;
+              memberKey.current += 1;
+              setGroup((current) => [...current, {
+                key,
+                vetoes: [],
+                tops: [],
+                critic: "balanced",
+                anchors: {},
+                people: [],
+                history: [],
+              }]);
+              setPage(key);
+            }}
+          >
+            Add group member
+          </button>
+        </div>
 
-        <fieldset>
-          <legend>A few movies you know</legend>
-          <p className="hint">Loved, liked, or meh. Haven't seen leaves the movie out of your profile.</p>
-          <AnchorChoices
-            anchors={anchors}
-            onRate={(movieId, rating) => setAnchors((current) => ({ ...current, [movieId]: rating }))}
-          />
-        </fieldset>
+        {page === "you" ? (
+          <fieldset>
+            <legend>You</legend>
+            <TasteFields
+              prefix="you"
+              genres={genres}
+              vetoes={vetoes}
+              onVeto={(genre) => setVetoes((current) => toggleLimited(current, genre, 3))}
+              tops={tops}
+              onTop={(genre) => setTops((current) => toggleLimited(current, genre, 3))}
+              critic={critic}
+              onCritic={setCritic}
+              people={people}
+              onPeople={setPeople}
+              history={history}
+              onHistory={setHistory}
+              anchors={anchors}
+              onRate={(movieId, rating) => setAnchors((current) => ({ ...current, [movieId]: rating }))}
+            />
+          </fieldset>
+        ) : group.filter((member) => member.key === page).map((member) => (
+          <fieldset key={member.key}>
+            <legend>Person {group.findIndex((item) => item.key === member.key) + 2}</legend>
+            <div className="row-actions">
+              <button
+                className="ghost"
+                type="button"
+                onClick={() => {
+                  setGroup((current) => current.filter((item) => item.key !== member.key));
+                  setPage("you");
+                }}
+              >
+                Remove
+              </button>
+            </div>
+            <TasteFields
+              prefix={`member-${member.key}`}
+              genres={genres}
+              vetoes={member.vetoes}
+              onVeto={(genre) => setGroup((current) => current.map((item) => (
+                item.key === member.key ? { ...item, vetoes: toggleLimited(item.vetoes, genre, 3) } : item
+              )))}
+              tops={member.tops}
+              onTop={(genre) => setGroup((current) => current.map((item) => (
+                item.key === member.key ? { ...item, tops: toggleLimited(item.tops, genre, 3) } : item
+              )))}
+              critic={member.critic}
+              onCritic={(next) => setGroup((current) => current.map((item) => (
+                item.key === member.key ? { ...item, critic: next } : item
+              )))}
+              people={member.people || []}
+              onPeople={(next) => setGroup((current) => current.map((item) => (
+                item.key === member.key ? { ...item, people: next } : item
+              )))}
+              history={member.history || []}
+              onHistory={(rows) => setGroup((current) => current.map((item) => (
+                item.key === member.key ? { ...item, history: rows } : item
+              )))}
+              anchors={member.anchors}
+              onRate={(movieId, rating) => setGroup((current) => current.map((item) => (
+                item.key === member.key
+                  ? { ...item, anchors: { ...item.anchors, [movieId]: rating } }
+                  : item
+              )))}
+            />
+          </fieldset>
+        ))}
 
         <div>
           <button className="primary" type="submit" disabled={loading}>
@@ -515,8 +505,8 @@ export default function App() {
                     {movie.members?.length ? (
                       <ul className="members">
                         {movie.members.map((member) => (
-                          <li key={member.user_id}>
-                            User {member.user_id} · {Number(member.stars).toFixed(1)}★
+                          <li key={member.name}>
+                            {member.name} · {Number(member.stars).toFixed(1)}★
                           </li>
                         ))}
                       </ul>
@@ -573,12 +563,13 @@ export default function App() {
                   method: "POST",
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({
-                    user_id: userRef.current.value.trim(),
+                    user_id: guestId,
                     movie_id: pick.movie_id,
                     rating: Number(watchRating),
                   }),
                 });
                 const data = await response.json();
+                if (response.ok && data.user_id) setGuestId(data.user_id);
                 setWatchMessage(response.ok ? `Saved ${data.rating}★ for ${pick.title}.` : (data.error || "Could not save that rating."));
               } catch {
                 setWatchMessage("Could not save that rating.");

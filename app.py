@@ -329,6 +329,16 @@ def parse_user_id(raw: str) -> int:
     return user_id
 
 
+def optional_user_id(raw) -> int | None:
+    """A blank id is a new viewer with no rating history."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    return parse_user_id(text)
+
+
 def group_score(stars: list[float]) -> tuple[float, float, float, bool]:
     """Average member predictions, then penalize a movie anyone would rate under 3."""
     average = sum(stars) / len(stars)
@@ -522,25 +532,27 @@ def genres():
 def suggestions():
     payload = request.get_json(silent=True) or {}
     try:
-        user_ids = [parse_user_id(str(payload.get("user_id", "")))]
+        user_ids = [optional_user_id(payload.get("user_id"))]
     except (TypeError, ValueError):
         return jsonify({"error": "Enter a valid integer user_id"}), 400
 
     host = read_survey(payload)
     surveys = [host]
+    names = ["You"]
     group = payload.get("group", [])
     if group is None:
         group = []
     if not isinstance(group, list):
-        return jsonify({"error": "Enter a valid integer user_id"}), 400
+        return jsonify({"error": "Group members must be a list"}), 400
     try:
         for member in group:
             if not isinstance(member, dict):
                 raise ValueError
-            member_id = parse_user_id(str(member.get("user_id", "")).strip())
-            if member_id in user_ids:
+            member_id = optional_user_id(member.get("user_id"))
+            if member_id is not None and member_id in user_ids:
                 continue
             user_ids.append(member_id)
+            names.append(f"Person {len(names) + 1}")
             surveys.append(read_survey({
                 "veto_genres": member.get("veto_genres"),
                 "top_genres": member.get("top_genres"),
@@ -563,9 +575,13 @@ def suggestions():
                 genres_by_movie = {row[0]: set(row[1] or []) for row in cur.fetchall()}
                 cur.execute("SELECT movie_id, title, year, director, actors, tags FROM movies")
                 catalog = catalog_index(cur.fetchall())
+                cached_rows = {}
                 for user_id in user_ids:
-                    cur.execute(FEATURES_SQL, (user_id,) * 7)
-                    member_rows.append(cur.fetchall())
+                    lookup_id = -1 if user_id is None else user_id
+                    if lookup_id not in cached_rows:
+                        cur.execute(FEATURES_SQL, (lookup_id,) * 7)
+                        cached_rows[lookup_id] = cur.fetchall()
+                    member_rows.append(cached_rows[lookup_id])
         finally:
             conn.close()
     except Exception:
@@ -579,7 +595,7 @@ def suggestions():
     all_seen = set().union(*(survey["seen_ids"] for survey in surveys))
 
     by_movie: dict[int, dict] = {}
-    for user_id, rows, survey in zip(user_ids, member_rows, surveys):
+    for user_id, name, rows, survey in zip(user_ids, names, member_rows, surveys):
         for row in rows:
             movie_id, title, year, genre = row[0], row[1], row[2], row[3]
             movie_genres = set(genres_by_movie.get(movie_id, set()))
@@ -608,7 +624,7 @@ def suggestions():
                 "already_rated": False,
             })
             entry["stars"].append(stars)
-            entry["members"].append({"user_id": user_id, "stars": float(f"{stars:.1f}")})
+            entry["members"].append({"name": name, "stars": float(f"{stars:.1f}")})
             for reason in reasons:
                 if reason not in entry["reasons"]:
                     entry["reasons"].append(reason)
@@ -646,11 +662,7 @@ def suggestions():
         })
 
     ranked.sort(key=lambda item: (-item["score"], item["movie_id"]))
-    return jsonify({
-        "user_id": user_ids[0],
-        "user_ids": user_ids,
-        "suggestions": ranked[:10],
-    })
+    return jsonify({"suggestions": ranked[:10]})
 
 
 @app.get("/api/people")
@@ -691,21 +703,39 @@ def people():
     return jsonify({"people": found})
 
 
+def create_guest(cur) -> int:
+    cur.execute(
+        """
+        INSERT INTO users (user_id, gender, age_id, occupation_id, zip_code)
+        SELECT COALESCE(MAX(user_id), 0) + 1,
+               'M',
+               (SELECT age_id FROM age_groups ORDER BY age_id LIMIT 1),
+               (SELECT occupation_id FROM occupations ORDER BY occupation_id LIMIT 1),
+               '00000'
+        FROM users
+        RETURNING user_id
+        """
+    )
+    return cur.fetchone()[0]
+
+
 @app.post("/api/rate")
 def rate():
     payload = request.get_json(silent=True) or {}
     try:
-        user_id = parse_user_id(str(payload.get("user_id", "")).strip())
+        user_id = optional_user_id(payload.get("user_id"))
         movie_id = int(payload.get("movie_id"))
         rating = int(payload.get("rating"))
         if not 1 <= rating <= 5:
             raise ValueError
     except (TypeError, ValueError):
-        return jsonify({"error": "Enter a user, a movie, and a rating from 1 to 5"}), 400
+        return jsonify({"error": "Enter a movie and a rating from 1 to 5"}), 400
     try:
         conn = psycopg2.connect(database_url())
         try:
             with conn.cursor() as cur:
+                if user_id is None:
+                    user_id = create_guest(cur)
                 cur.execute(
                     """
                     INSERT INTO ratings (user_id, movie_id, rating, rated_at)
