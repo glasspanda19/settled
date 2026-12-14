@@ -223,3 +223,10 @@ settled_movielens_sample.csv
 
 node_modules/
 frontend/dist/
+
+# Local-only catalog sources, previews and metadata
+*.zip
+*.csv
+tmdb-cache/
+
+*.tsv.gz

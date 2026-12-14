@@ -1,0 +1,271 @@
+"""Invite-only movie nights, one row and one serialized writer per room."""
+
+import secrets
+from flask import g, jsonify, request
+from psycopg2.extras import Json
+
+
+class Problem(Exception):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+def viewer_name(value):
+    if not isinstance(value, str) or not 1 <= len(value.strip()) <= 24:
+        raise Problem("Enter a name with 1 to 24 characters.")
+    return value.strip()
+
+
+def validate_survey(raw):
+    if not isinstance(raw, dict):
+        raise Problem("Check the survey format.")
+
+    def items(key, limit):
+        values = raw.get(key, [])
+        if not isinstance(values, list) or len(values) > limit:
+            raise Problem(f"Check {key.replace('_', ' ')}. Limit: {limit}.")
+        return values
+
+    clean = {}
+    for key, max_n in [("eras", 5), ("veto_genres", 3), ("top_genres", 3)]:
+        values = items(key, max_n)
+        if any(not isinstance(x, str) or not x.strip() or len(x) > 60 for x in values):
+            raise Problem("Invalid selection.")
+        clean[key] = list(dict.fromkeys(values))
+    if set(clean["eras"]) - {"older", "1990s", "2000s", "2010s", "2020s"}:
+        raise Problem("Choose a listed release period.")
+    if set(clean["veto_genres"]) & set(clean["top_genres"]):
+        raise Problem("A genre cannot be both required and vetoed.")
+    clean["critic"] = raw.get("critic", "balanced")
+    if clean["critic"] not in ("balanced", "easy", "tough"):
+        raise Problem("Invalid rating style.")
+    clean["english_only"] = raw.get("english_only") is True
+    clean["people"] = []
+    for p in items("people", 20):
+        if (
+            not isinstance(p, dict)
+            or p.get("kind") not in ("director", "actor")
+            or not isinstance(p.get("name"), str)
+            or len(p["name"]) > 160
+        ):
+            raise Problem("Choose an actor or director from the list.")
+        clean["people"].append({"name": p["name"], "kind": p["kind"]})
+    clean["anchors"] = []
+    for a in items("anchors", 20):
+        if (
+            not isinstance(a, dict)
+            or type(a.get("movie_id")) != int
+            or a.get("rating") not in ("loved", "liked", "meh", "unseen")
+        ):
+            raise Problem("Check your movie answers.")
+        clean["anchors"].append(dict(movie_id=a["movie_id"], rating=a["rating"]))
+    clean["history"] = []
+    for h in items("history", 20000):
+        if (
+            not isinstance(h, dict)
+            or type(h.get("rating")) not in (int, float)
+            or not 0.5 <= h["rating"] <= 5
+        ):
+            raise Problem("Check the rating scale in your file.")
+        if type(h.get("movie_id")) == int:
+            clean["history"].append(dict(movie_id=h["movie_id"], rating=h["rating"]))
+        elif isinstance(h.get("title"), str) and type(h.get("year")) == int:
+            clean["history"].append(
+                dict(title=h["title"][:256], year=h["year"], rating=h["rating"])
+            )
+        else:
+            raise Problem("Check the title and year in your file.")
+    return clean
+
+
+def member(name):
+    return dict(
+        id=secrets.token_urlsafe(8),
+        viewer=g.viewer,
+        name=viewer_name(name),
+        survey=None,
+        ready=False,
+        votes={},
+    )
+
+
+def totals(state):
+    return {
+        str(m["movie_id"]): sum(
+            p["votes"].get(str(m["movie_id"]), 0) for p in state["members"]
+        )
+        for m in state["suggestions"]
+    }
+
+
+def public(code, state):
+    people = state["members"]
+    me = next((p for p in people if p["viewer"] == g.viewer), None)
+    # No other member's session key, survey, CSV history or individual ballot is exposed.
+    info = dict(
+        code=code,
+        host=people[0]["name"],
+        phase=state["phase"],
+        version=state["version"],
+        joined=bool(me),
+        count=len(people),
+    )
+    if me:
+        info.update(
+            isHost=me == people[0],
+            me=me["id"],
+            survey=me["survey"],
+            votes=me["votes"],
+            members=[
+                dict(name=p["name"], id=p["id"], ready=p["ready"]) for p in people
+            ],
+            suggestions=state["suggestions"],
+            eligible=state.get("eligible"),
+            locked=state["locked"],
+            totals=totals(state),
+            round=state["round"],
+        )
+        shared = people[0]["survey"] or {}
+        info["settings"] = {k: shared.get(k) for k in ["eras", "english_only"]}
+    return jsonify(info)
+
+
+def reopen(state):
+    state.update(phase="survey", suggestions=[], locked=None, eligible=None)
+    state["round"] += 1
+    for person in state["members"]:
+        person["votes"] = {}
+        person["ready"] = False
+
+
+def act(cur, state, data, recommend, guest_id):
+    action = data.get("action")
+    people = state["members"]
+    me = next((p for p in people if p["viewer"] == g.viewer), None)
+    if action == "join":
+        if me:
+            return
+        if state["phase"] != "survey":
+            raise Problem("The host needs to reopen the survey first.", 409)
+        if len(people) >= 12:
+            raise Problem("The room is full.")
+        new = member(data.get("name"))
+        if any(p["name"].casefold() == new["name"].casefold() for p in people):
+            raise Problem("Someone already uses that name. Try another.")
+        people.append(new)
+        state["eligible"] = None
+        return
+    if not me:
+        raise Problem("Join the room first.", 403)
+    if (
+        action in ("remove", "generate", "lock", "unlock", "reopen", "close")
+        and me != people[0]
+    ):
+        raise Problem("Only the host can do that.", 403)
+    if data.get("round") != state["round"]:
+        raise Problem("The room changed. Refresh and try again.", 409)
+    phase = state["phase"]
+    if action == "close":
+        return "delete"
+    if action == "reopen":
+        reopen(state)
+    elif action == "leave":
+        if me == people[0]:
+            raise Problem("The host can end the room.")
+        people.remove(me)
+        reopen(state)
+    elif action == "remove" and phase == "survey":
+        target = next((p for p in people[1:] if p["id"] == data.get("id")), None)
+        if not target:
+            raise Problem("Member not found.")
+        people.remove(target)
+        state["eligible"] = None
+    elif action == "edit" and phase == "survey":
+        me["ready"] = False
+        state["eligible"] = None
+    elif action == "submit" and phase == "survey":
+        survey = validate_survey(data.get("survey"))
+        if any("movie_id" not in h for h in survey["history"]):
+            raise Problem("Preview the import before submitting.")
+        if len(survey["history"]) > 2000:
+            raise Problem("Use up to 2,000 matched ratings in a shared room.")
+        me["survey"] = survey
+        me["ready"] = True
+        state["eligible"] = None
+    elif action == "generate" and phase == "survey":
+        if not all(p["ready"] for p in people):
+            raise Problem("Wait for everyone to submit their survey.", 409)
+        work = [
+            dict(name=p["name"], survey=p["survey"], uid=guest_id(cur, p["viewer"]))
+            for p in people
+        ]
+        result = recommend(cur, work, people[0]["survey"])
+        state.update(result)
+        state["round"] += 1
+        if result["suggestions"]:
+            state["phase"] = "vote"
+    elif action == "vote" and phase == "vote":
+        movie = str(data.get("movie_id"))
+        vote = data.get("vote")
+        if type(vote) != int or vote not in (-1, 0, 1) or movie not in totals(state):
+            raise Problem("Choose a shortlisted movie and vote.")
+        me["votes"][movie] = vote
+    elif action == "lock" and phase == "vote":
+        scores = totals(state)
+        leader = max(scores, key=scores.get)
+        if str(data.get("movie_id")) != leader:
+            raise Problem("The lead changed. Check the top pick and try again.", 409)
+        state.update(phase="locked", locked=int(leader))
+        state["round"] += 1
+    elif action == "unlock" and phase == "locked":
+        state.update(phase="vote", locked=None)
+        state["round"] += 1
+    else:
+        raise Problem("That action is unavailable in this round.", 409)
+
+
+def register_rooms(app, transaction, payload, recommend, guest_id):
+    @app.post("/api/rooms")
+    def create_room():
+        state = dict(
+            phase="survey",
+            members=[member(payload().get("name"))],
+            suggestions=[],
+            locked=None,
+            version=1,
+            round=1,
+        )
+        code = secrets.token_urlsafe(16)
+        with transaction() as cur:
+            cur.execute("DELETE FROM watch_rooms WHERE expires_at<=now()")
+            cur.execute(
+                "INSERT INTO watch_rooms(code,state) VALUES(%s,%s)", (code, Json(state))
+            )
+        return public(code, state), 201
+
+    @app.route("/api/rooms/<code>", methods=["GET", "POST"])
+    def room(code):
+        write = request.method == "POST"
+        with transaction() as cur:
+            statement = (
+                "SELECT state FROM watch_rooms WHERE code=%s AND expires_at>now()"
+            )
+            cur.execute(statement + (" FOR UPDATE" if write else ""), (code,))
+            row = cur.fetchone()
+            if not row:
+                raise Problem("This room has expired or was closed.", 404)
+            state = row[0]
+            if write:
+                if act(cur, state, payload(), recommend, guest_id) == "delete":
+                    cur.execute("DELETE FROM watch_rooms WHERE code=%s", (code,))
+                    return jsonify(closed=True)
+                state["version"] += 1
+                cur.execute(
+                    "UPDATE watch_rooms SET state=%s WHERE code=%s", (Json(state), code)
+                )
+            elif request.args.get("version") == str(state["version"]) and any(
+                p["viewer"] == g.viewer for p in state["members"]
+            ):
+                return jsonify(unchanged=True)
+        return public(code, state)

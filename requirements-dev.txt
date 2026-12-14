@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest>=8
+playwright>=1.45
+pgserver==0.1.4
