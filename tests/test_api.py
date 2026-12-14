@@ -24,7 +24,8 @@ def db():
         with conn, conn.cursor() as cur:
             cur.execute((ROOT / "upgrade.sql").read_text())
             cur.execute(
-                "UPDATE movies SET actors='Tim Allen|Sigourney Weaver',country='USA' WHERE movie_id=3175"
+                """UPDATE movies SET actors='Tim Allen|Sigourney Weaver',
+                   country='USA', imdb_id='177789' WHERE movie_id=3175"""
             )
         yield conn
 
@@ -73,6 +74,15 @@ def test_eligibility(client, data, expected):
     result = suggest(client, **data)
     assert len(result) == len(expected)
     assert {m["movie_id"] for m in result} == expected
+
+
+def test_empty_results_explain_seen_without_relaxing_filters(client):
+    result = client.post(
+        "/api/suggestions",
+        json={"eras": ["2000s"], "history": [{"movie_id": 3535, "rating": 4}]},
+    ).json
+    assert not result["suggestions"] and result["eligible"] == 0
+    assert "already rated" in result["empty_reason"]
 
 
 @pytest.mark.parametrize(
@@ -165,6 +175,54 @@ def test_preview_deduplicates_and_matches_articles(client):
     )
 
 
+def test_imdb_import_checks_year_id_and_fallback(client):
+    movie = {"title": "Galaxy Quest", "year": 1999, "rating": 2, "imdb_id": "tt0177789"}
+    preview = client.post(
+        "/api/import",
+        json={
+            "history": [
+                dict(movie, title="银河追缉令"),
+                dict(movie, year=1998),
+                dict(movie, imdb_id="tt9999999"),
+                dict(movie, imdb_id=["invalid"]),
+                dict(movie, rating=3.5),
+                {
+                    "title": "The Transformers: The Movie",
+                    "year": 1986,
+                    "rating": 4,
+                    "imdb_id": "tt0092106",
+                },
+            ]
+        },
+    ).json
+    assert preview["history"] == [
+        {"movie_id": 3175, "rating": 3.5},
+        {"movie_id": 1205, "rating": 4},
+    ]
+    assert preview["report"] == {"matched": 2, "unmatched": 3, "duplicates": 1}
+    assert not suggest(
+        client,
+        eras=["1990s"],
+        top_genres=["Comedy"],
+        history=[dict(movie, title="银河追缉令")],
+    )
+
+
+def test_ambiguous_imdb_id_does_not_pick_a_title():
+    catalog, by_id = catalog_index(
+        [
+            (1, "Alpha", 1995, None, None, None, None, "tt0001234"),
+            (2, "Beta", 1995, None, None, None, None, "1234"),
+        ]
+    )
+    matched, report = resolve_history(
+        [{"title": "Alpha", "year": 1995, "rating": 5, "imdb_id": "tt0001234"}],
+        catalog,
+        by_id,
+    )
+    assert not matched and report["unmatched"] == 1
+
+
 def test_anchor_overrides_import_once():
     profile = read_survey(
         dict(
@@ -183,6 +241,7 @@ def test_anchor_overrides_import_once():
 
 
 def test_saved_rating_uses_same_browser_and_forget(client, db):
+    assert client.get("/api/rate/3175").json == {"rating": None}
     for rating in [3, 5]:
         assert (
             client.post(
@@ -190,6 +249,10 @@ def test_saved_rating_uses_same_browser_and_forget(client, db):
             ).status_code
             == 200
         )
+        assert client.get("/api/rate/3175").json == {"rating": rating}
+        assert app.test_client().get("/api/rate/3175?user_id=2747").json == {
+            "rating": None
+        }
     assert client.get("/api/genres").json["returning"]
     assert 3175 not in {m["movie_id"] for m in suggest(client)}
     assert 3175 in {m["movie_id"] for m in suggest(app.test_client())}
@@ -201,6 +264,7 @@ def test_saved_rating_uses_same_browser_and_forget(client, db):
         cur.execute("SELECT rating FROM ratings WHERE user_id=2747 AND movie_id=3175")
         assert cur.fetchone() == (5,)
     client.post("/api/forget", json={})
+    assert client.get("/api/rate/3175").json == {"rating": None}
     assert not client.get("/api/genres").json["returning"]
     assert 3175 in {m["movie_id"] for m in suggest(client)}
 
@@ -267,10 +331,79 @@ def test_room(client):
     )
     assert all(not p["ready"] for p in opened["members"])
     assert guest.get(url).json["survey"]["history"] == guest_survey["history"]
+    action(host, "submit", round=5, survey={"top_genres": ["Comedy"]})
     action(guest, "leave", round=5)
     assert not guest.get(url).json["joined"]
-    action(host, "close", round=6)
+    assert host.get(url).json["members"][0]["ready"]
+    action(host, "close", round=5)
     assert host.get(url).status_code == 404
+
+
+def test_room_conflict_and_recovery(client):
+    guest = app.test_client()
+    url = "/api/rooms/" + client.post("/api/rooms", json={"name": "Host"}).json["code"]
+    guest.post(url, json={"action": "join", "name": "Alex"})
+    client.post(
+        url, json={"action": "submit", "round": 1, "survey": {"top_genres": ["Comedy"]}}
+    )
+    guest.post(
+        url,
+        json={"action": "submit", "round": 1, "survey": {"veto_genres": ["Comedy"]}},
+    )
+    conflict = client.post(url, json={"action": "generate", "round": 1}).json
+    assert conflict["phase"] == "survey" and conflict["eligible"] == 0
+    assert (
+        "vetoed" in conflict["empty_reason"] and "Alex" not in conflict["empty_reason"]
+    )
+    assert guest.get(url).json["empty_reason"] == conflict["empty_reason"]
+    assert "empty_reason" not in app.test_client().get(url).json
+    guest.post(url, json={"action": "edit", "round": 2})
+    assert "empty_reason" not in client.get(url).json
+    guest.post(url, json={"action": "submit", "round": 2, "survey": {}})
+    result = client.post(url, json={"action": "generate", "round": 2}).json
+    assert result["phase"] == "vote" and "empty_reason" not in result
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_departure_during_vote_or_after_lock(client, db, locked):
+    guest, third = app.test_client(), app.test_client()
+    code = client.post("/api/rooms", json={"name": "Host"}).json["code"]
+    url = "/api/rooms/" + code
+    for c, name in [(guest, "Guest"), (third, "Third")]:
+        c.post(url, json={"action": "join", "name": name})
+    for c in (client, guest, third):
+        c.post(url, json={"action": "submit", "round": 1, "survey": {}})
+    room = client.post(url, json={"action": "generate", "round": 1}).json
+    mid = room["suggestions"][1]["movie_id"]
+    vote = guest.post(
+        url, json={"action": "vote", "round": 2, "movie_id": mid, "vote": 1}
+    ).json
+    if locked:
+        assert (
+            client.post(
+                url, json={"action": "lock", "round": 2, "movie_id": mid}
+            ).status_code
+            == 200
+        )
+    left = guest.post(url, json={"action": "leave", "round": 3 if locked else 2}).json
+    assert not left["joined"] and "suggestions" not in left
+    now = client.get(url).json
+    assert now["count"] == 2
+    if locked:
+        assert now["phase"] == "locked" and now["locked"] == mid
+        assert now["totals"] == vote["totals"] and now["finalized"]
+        assert (
+            client.post(url, json={"action": "unlock", "round": 3}).status_code == 409
+        )
+        third.post(url, json={"action": "leave", "round": 3})
+        assert client.get(url).json["totals"][str(mid)] == 1
+        with db, db.cursor() as cur:
+            cur.execute("SELECT state FROM watch_rooms WHERE code=%s", (code,))
+            assert len(cur.fetchone()[0]["members"]) == 1
+        now = client.post(url, json={"action": "reopen", "round": 3}).json
+    assert now["phase"] == "survey" and not now["finalized"]
+    assert not now["totals"] and not now["suggestions"] and now["locked"] is None
+    assert all(not m["ready"] for m in now["members"])
 
 
 def test_expiry(client, db):
@@ -373,6 +506,7 @@ def test_room_capacity_and_simultaneous_ballots(client):
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         list(pool.map(lambda i: run(i, "join", name=f"Viewer {i}"), range(1, 12)))
+        assert app.test_client().get(url).json["full"]
         assert (
             app.test_client()
             .post(url, json=dict(action="join", name="One more"))
