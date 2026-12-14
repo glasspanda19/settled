@@ -1,89 +1,43 @@
-# Movie suggestions
+# Recommendations and shared movie nights
 
-## Problem
+## Eligibility
 
-The page can score one movie the person already has in mind. It cannot show other movies that same person is likely to enjoy, or how strong those suggestions are compared with each other. One recommend-or-skip line is not a list, and it is not a rating they can compare.
+The host chooses any combination of available periods. The UI displays the first and last release years in each populated period. A selected country filter admits USA, UK, Canada, Australia, Ireland and New Zealand. Country of production is a proxy for language. Unknown countries are excluded when this filter is on.
 
-## User
+For each participant with wanted genres, at least one must match. All participants must pass this rule. Anyone's veto or prior rating excludes a movie. If nothing remains, show a message and allow edits. Never silently relax a filter.
 
-A person who already uses the movie check and knows a numeric user ID. They want five movies for that user, with a score on each one, without looking up movie IDs first.
+## Ordering and scores
 
-## Acceptance criteria
+1. Use the frozen V2 ridge coefficients and training prior. Use available rating counts, sums and the survey seeds to compute smoothed affinities. Movie statistics for newer titles combine their external summary with app ratings.
+2. Add the viewer's rating-style offset once, then clip the result to one through five stars. Easy and tough use +0.20 and −0.20. These are interface heuristics. The underlying model has not been retrained.
+3. Average the individual predictions. For groups only, if the lowest prediction is below 3, subtract the gap to 3 with a floor of 1. Rank by unrounded fit, then average unclipped value, then smaller movie ID.
+4. Keep up to ten. If an eligible actor or director favorite is missing from the entire list, replace the last entry with the highest-ranked eligible favorite across the group. The displayed prediction stays unchanged.
+5. Order by net votes. Ties preserve the original shortlist order. Only the host can lock the current leader. Voting stays closed until the host unlocks or reopens.
 
-- The existing User ID and Movie ID fields and the Predict button are still on the page. Predict still shows the single-movie result and does not change the suggestion list.
-- There is one User ID field, shared by both actions, and a separate Suggest button.
-- After Suggest, the screen shows five movies for that user.
-- The five movies are ordered from highest score to lowest. If two scores match, the movie with the smaller movie ID comes first.
-- Each row shows the title, the year, the genre, and a score. If the movie has no genre, the genre reads `none`.
-- The score is the existing predicted stars divided by 5, times 100, shown with one decimal place. A movie that Predict shows as `4.00` stars shows as `80.0` here.
-- Predicted stars are already limited to the range 1 through 5, so these scores fall from 20.0 through 100.0.
-- A movie this user has already rated includes the words `already rated` on its row. A movie they have not rated does not.
-- Suggest replaces the previous list. It does not remove the single-movie prediction, and Predict does not remove the list.
-- If the database has fewer than five movies, the list shows every movie it does have, still highest score first.
-- A non-integer user ID shows an error in the suggestion area and does not show a list. The single-movie result stays as it was.
-- If suggestions cannot be loaded, the suggestion area says so, and the single-movie result stays as it was.
+IMDb imports use the Your Rating column divided by two. Letterboxd ratings retain half stars. Match by title and year, ignore ambiguous matches, keep the last duplicate and let an explicit survey rating take precedence. Uploads preview how many films matched. The original CSV is never stored. A room accepts up to 2,000 matched ratings per participant. One-device mode accepts up to 20,000 rows per import, subject to the 4 MB JSON request limit.
 
-## Data needed
+## State and privacy
 
-For every movie in the database:
+- One device uses POST /api/suggestions. Only the first viewer has the browser's saved rating history. Use separate devices for independent persistent profiles.
+- POST /api/rooms creates a room with up to 12 members. GET and POST /api/rooms/&lt;code&gt; read and change it. Room membership uses a random browser cookie. Anyone with the invitation can request to join during surveys. Avoid sharing the link publicly.
+- The host sets shared filters. Everyone submits before generation. Editing clears readiness. Reopening clears the shortlist and ballots, keeps the answers for editing and asks everyone to confirm again.
+- Polling checks for changes about every 2.2 seconds. Database row locks serialize writes. A round number rejects stale actions. The shared view shows names, readiness, individual predictions, relevant match reasons and totals. A member receives only their own raw answers and votes.
+- Rooms expire after 24 hours. Closing deletes the row immediately. The next creation purges expired rows. A periodic purge can be added before large-scale use.
+- Saving a rating creates or updates a browser profile with a 90-day cookie. Forgetting disconnects the profile. Ratings remain in the aggregate. Losing the host cookie loses control of that room.
 
-- `movie_id`, `title`, and `year`
-- The movie’s primary genre, chosen the same way as the single-movie check
-- The same inputs that check already uses to predict stars: the user’s rating count and sum, the movie’s rating count and sum, and the user’s rating count and sum inside that primary genre
-- Whether this user already has a rating row for that movie
+## Local review evidence
 
-The star prediction is the one the single-movie check already uses. The suggestion score is that star value divided by 5, times 100. No new model.
+The disposable database used MovieLens 1M with a subset of HetRec fields, followed by the compact MovieLens 32M extension. One personal test also included optional IMDb credits. These are local measurements. The hosted database and its volume were untouched.
 
-The top five movies by that score are returned. Movies the user has already rated stay in the running.
+| Check | Result |
+| --- | --- |
+| Base data | 3,883 films, 1,000,209 ratings |
+| Additional titles | 6,075 after skipping 4 identifier collisions |
+| Expanded catalog | 9,958 films, 1,000,209 rating rows, every year from 2001 through 2023 represented |
+| Additional credits with optional personal data | 6,005 directors, 5,821 casts and 2,115 countries, counted by film |
+| Local database size | 118,247,907 to 120,664,547 bytes after analysis |
+| Horror for one person, Comedy for another | 151 eligible titles, each returned title matched both |
+| 2020s Comedy with Action and Horror vetoes | 98 eligible titles |
+| Browser check | Two separate Chromium contexts, including widths from 320 to 768 pixels for the guest |
 
-## Endpoint contract
-
-`GET /api/suggestions?user_id=2747`
-
-The single-movie `POST /api/predict` contract does not change.
-
-Request:
-
-- Query parameter `user_id`, an integer.
-
-Success response, `200`, JSON:
-
-```json
-{
-  "user_id": 2747,
-  "suggestions": [
-    {
-      "movie_id": 3175,
-      "title": "Galaxy Quest",
-      "year": 1999,
-      "genre": "Adventure",
-      "score": 80.0,
-      "already_rated": false
-    }
-  ]
-}
-```
-
-- `suggestions` has five objects, or fewer if the database has fewer than five movies.
-- Order is score descending, then `movie_id` ascending.
-- `genre` is a string, or `null` when the movie has no genre. The screen shows `none` for `null`.
-- `score` is a number with one decimal place.
-- `already_rated` is true when this user has a rating for that movie.
-
-Errors, JSON:
-
-- `400` when `user_id` is missing or not an integer: `{ "error": "Enter a valid integer user_id" }`
-- `500` when the database cannot be used: `{ "error": "Database unavailable" }`
-
-An integer user ID that has no rating history still returns `200` and five movies. Those rows use the same empty-history star prediction as the single-movie check, and `already_rated` is false.
-
-## Screen
-
-The current movie check stays at the top: heading, shared User ID field, Movie ID field, Predict button, and the prediction text under it.
-
-A Suggest button sits with that form. Under the prediction text, a suggestion list appears after Suggest:
-
-1. Title, year, genre, and score, highest score first.
-2. `already rated` on a row only when this user has rated that movie.
-
-The list is empty until the first successful Suggest. Errors from Suggest appear in that list area and do not replace the prediction text.
+These tests establish filter behavior and room functionality. They do not estimate user satisfaction or out-of-sample accuracy. Test actual mobile browsers and review hosted storage, data permissions and metadata coverage before release.
