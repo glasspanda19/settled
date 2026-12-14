@@ -1,21 +1,23 @@
-#!/usr/bin/env python3
 """Settled API and production frontend."""
 
 from __future__ import annotations
 
 import hashlib
-import secrets
-from contextlib import closing, contextmanager
+import heapq
 import math
 import os
+import re
+import secrets
 import time
+import unicodedata
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import psycopg2
-from flask import Flask, jsonify, request, send_from_directory, g
+from flask import Flask, g, jsonify, request, send_from_directory
 
-from model.rating_model import GLOBAL_PRIOR, smooth_mean, raw_rating
-from rooms import register_rooms, Problem, validate_survey, viewer_name
+from model.rating_model import GLOBAL_PRIOR, raw_rating, smooth_mean
+from rooms import Problem, register_rooms, validate_survey, viewer_name
 
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT / "frontend" / "dist"
@@ -27,151 +29,15 @@ ORDER BY movie_id
 LIMIT 3
 """
 
-FEATURES_SQL = """
-WITH user_stats AS (
-    SELECT COUNT(*) AS user_cnt, COALESCE(SUM(rating), 0) AS user_sum
-    FROM ratings
-    WHERE user_id = %s
-),
-movie_stats AS (
-    SELECT movie_id, COUNT(*) AS movie_cnt, COALESCE(SUM(rating), 0) AS movie_sum
-    FROM ratings
-    GROUP BY movie_id
-),
--- Current survey and CSV entries already contribute through the in-memory seeds.
-personal AS (
-    SELECT movie_id,rating FROM ratings
-    WHERE user_id=%s AND NOT (movie_id=ANY(%s::int[]))
-),
-user_genre_stats AS (
-    SELECT mg.genre_id,
-           COUNT(*) AS genre_cnt,
-           COALESCE(SUM(r.rating), 0) AS genre_sum
-    FROM personal r
-    JOIN movie_genres mg ON mg.movie_id = r.movie_id
-    GROUP BY mg.genre_id
-),
-genre_aff AS (
-    SELECT mg.movie_id,
-           array_agg(g.name ORDER BY g.name) AS genre_names,
-           array_agg(COALESCE(ugs.genre_cnt, 0) ORDER BY g.name) AS genre_cnts,
-           array_agg(COALESCE(ugs.genre_sum, 0) ORDER BY g.name) AS genre_sums
-    FROM movie_genres mg
-    JOIN genres g ON g.genre_id = mg.genre_id
-    LEFT JOIN user_genre_stats ugs ON ugs.genre_id = mg.genre_id
-    GROUP BY mg.movie_id
-),
-user_director_stats AS (
-    SELECT m.director,
-           COUNT(*) AS director_cnt,
-           COALESCE(SUM(r.rating), 0) AS director_sum
-    FROM personal r
-    JOIN movies m ON m.movie_id = r.movie_id
-    WHERE m.director IS NOT NULL
-    GROUP BY m.director
-),
-user_decade_stats AS (
-    SELECT m.year / 10 AS decade,
-           COUNT(*) AS decade_cnt,
-           COALESCE(SUM(r.rating), 0) AS decade_sum
-    FROM personal r
-    JOIN movies m ON m.movie_id = r.movie_id
-    GROUP BY m.year / 10
-),
-user_actor_stats AS (
-    SELECT btrim(actor_name) AS actor,
-           COUNT(*) AS actor_cnt,
-           COALESCE(SUM(r.rating), 0) AS actor_sum
-    FROM personal r
-    JOIN movies m ON m.movie_id = r.movie_id
-    CROSS JOIN LATERAL unnest(string_to_array(m.actors, '|')) AS actor_name
-    WHERE btrim(actor_name) <> ''
-    GROUP BY btrim(actor_name)
-),
-movie_actor_aff AS (
-    SELECT m.movie_id,
-           array_agg(names.actor ORDER BY names.actor) AS actor_names,
-           array_agg(COALESCE(ua.actor_cnt, 0) ORDER BY names.actor) AS actor_cnts,
-           array_agg(COALESCE(ua.actor_sum, 0) ORDER BY names.actor) AS actor_sums
-    FROM movies m
-    CROSS JOIN LATERAL (
-        SELECT DISTINCT btrim(actor_name) AS actor
-        FROM unnest(string_to_array(m.actors, '|')) AS actor_name
-        WHERE btrim(actor_name) <> ''
-    ) names
-    LEFT JOIN user_actor_stats ua ON ua.actor = names.actor
-    GROUP BY m.movie_id
-),
-user_tag_stats AS (
-    SELECT btrim(tag_name) AS tag,
-           COUNT(*) AS tag_cnt,
-           COALESCE(SUM(r.rating), 0) AS tag_sum
-    FROM personal r
-    JOIN movies m ON m.movie_id = r.movie_id
-    CROSS JOIN LATERAL unnest(string_to_array(m.tags, '|')) AS tag_name
-    WHERE btrim(tag_name) <> ''
-    GROUP BY btrim(tag_name)
-),
-movie_tag_aff AS (
-    SELECT m.movie_id,
-           array_agg(names.tag ORDER BY names.tag) AS tag_names,
-           array_agg(COALESCE(ut.tag_cnt, 0) ORDER BY names.tag) AS tag_cnts,
-           array_agg(COALESCE(ut.tag_sum, 0) ORDER BY names.tag) AS tag_sums
-    FROM movies m
-    CROSS JOIN LATERAL (
-        SELECT DISTINCT btrim(tag_name) AS tag
-        FROM unnest(string_to_array(m.tags, '|')) AS tag_name
-        WHERE btrim(tag_name) <> ''
-    ) names
-    LEFT JOIN user_tag_stats ut ON ut.tag = names.tag
-    GROUP BY m.movie_id
-),
-primary_genre AS (
-    SELECT movie_id, MIN(genre_id) AS genre_id
-    FROM movie_genres
-    GROUP BY movie_id
-),
-rated AS (
-    SELECT movie_id
-    FROM ratings
-    WHERE user_id = %s
-)
-SELECT
-    m.movie_id,
-    m.title,
-    m.year,
-    g.name AS genre,
-    us.user_cnt,
-    us.user_sum,
-    COALESCE(ms.movie_cnt, 0) + m.external_count AS movie_cnt,
-    COALESCE(ms.movie_sum, 0) + m.external_sum AS movie_sum,
-    ga.genre_names,
-    ga.genre_cnts,
-    ga.genre_sums,
-    m.director,
-    CASE WHEN m.director IS NULL THEN 0 ELSE COALESCE(ud.director_cnt, 0) END AS director_cnt,
-    CASE WHEN m.director IS NULL THEN 0 ELSE COALESCE(ud.director_sum, 0) END AS director_sum,
-    maa.actor_names,
-    maa.actor_cnts,
-    maa.actor_sums,
-    COALESCE(udec.decade_cnt, 0) AS decade_cnt,
-    COALESCE(udec.decade_sum, 0) AS decade_sum,
-    mta.tag_names,
-    mta.tag_cnts,
-    mta.tag_sums,
-    m.country,
-    (rt.movie_id IS NOT NULL) AS already_rated
+# Movie statistics are independent of the viewer. Aggregate once per shortlist.
+MOVIE_STATS_SQL = """
+SELECT m.movie_id,
+       COALESCE(s.n, 0) + m.external_count,
+       COALESCE(s.total, 0) + m.external_sum
 FROM movies m
-CROSS JOIN user_stats us
-LEFT JOIN movie_stats ms ON ms.movie_id = m.movie_id
-LEFT JOIN genre_aff ga ON ga.movie_id = m.movie_id
-LEFT JOIN user_director_stats ud ON ud.director = m.director
-LEFT JOIN movie_actor_aff maa ON maa.movie_id = m.movie_id
-LEFT JOIN user_decade_stats udec ON udec.decade = m.year / 10
-LEFT JOIN movie_tag_aff mta ON mta.movie_id = m.movie_id
-LEFT JOIN primary_genre pg ON pg.movie_id = m.movie_id
-LEFT JOIN genres g ON g.genre_id = pg.genre_id
-LEFT JOIN rated rt ON rt.movie_id = m.movie_id
+LEFT JOIN (SELECT movie_id, COUNT(*) AS n, SUM(rating) AS total
+           FROM ratings GROUP BY movie_id) s ON m.movie_id = s.movie_id
+WHERE m.movie_id = ANY(%s)
 """
 
 app = Flask(__name__)
@@ -192,7 +58,7 @@ def database_url() -> str:
                 value = value.strip().strip("'\"")
                 if value:
                     return value
-    raise RuntimeError("DATABASE_URL is not configured")
+    raise Problem("The movie database is not configured.", 503)
 
 
 def movie_sample() -> dict:
@@ -220,86 +86,41 @@ def frontend_assets(filename):
 @app.get("/api/ids")
 def ids():
     """Existing user and movie ids, sorted, for the number selectors."""
-    try:
-        conn = psycopg2.connect(database_url())
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT user_id FROM users WHERE user_id > 0 ORDER BY user_id"
-                )
-                user_ids = [row[0] for row in cur.fetchall()]
-                cur.execute("SELECT movie_id FROM movies ORDER BY movie_id")
-                movie_ids = [row[0] for row in cur.fetchall()]
-        finally:
-            conn.close()
-    except Exception:
-        return jsonify({"error": "Database unavailable"}), 500
+    with transaction() as cur:
+        cur.execute("SELECT user_id FROM users WHERE user_id > 0 ORDER BY user_id")
+        user_ids = [row[0] for row in cur.fetchall()]
+        cur.execute("SELECT movie_id FROM movies ORDER BY movie_id")
+        movie_ids = [row[0] for row in cur.fetchall()]
     return jsonify({"user_ids": user_ids, "movie_ids": movie_ids})
 
 
 @app.get("/api/sample")
 def sample():
-    try:
-        return jsonify(movie_sample())
-    except Exception:
-        return jsonify({"error": "Database unavailable"}), 500
+    return jsonify(movie_sample())
 
 
-def prediction_inputs(row, mu: float, seeds: dict) -> dict[str, float]:
-    (
-        _movie_id,
-        _title,
-        year,
-        _genre,
-        user_cnt,
-        user_sum,
-        movie_cnt,
-        movie_sum,
-        genre_names,
-        genre_cnts,
-        genre_sums,
-        director,
-        director_cnt,
-        director_sum,
-        actor_names,
-        actor_cnts,
-        actor_sums,
-        decade_cnt,
-        decade_sum,
-        tag_names,
-        tag_cnts,
-        tag_sums,
-        _country,
-        _already_rated,
-    ) = row
-    genre_names = genre_names or []
-    director_extra = seeds["directors"].get(director or "", (0, 0.0))
-    actor_names = actor_names or []
-    inputs = {
-        "user_mean": smooth_mean(float(user_sum), int(user_cnt), mu),
-        "movie_mean": smooth_mean(float(movie_sum), int(movie_cnt)),
-        "user_all_genres": seeded_mean(
-            genre_names, genre_cnts, genre_sums, seeds["genres"], mu
-        ),
-        "user_director": smooth_mean(
-            float(director_sum) + director_extra[1],
-            int(director_cnt) + director_extra[0],
-            mu,
-        ),
-        "user_actors": seeded_mean(
-            actor_names, actor_cnts, actor_sums, seeds["actors"], mu
-        ),
-        "user_decade": smooth_mean(
-            float(decade_sum) + seeds["decades"].get(int(year) // 10, (0, 0.0))[1],
-            int(decade_cnt) + seeds["decades"].get(int(year) // 10, (0, 0.0))[0],
-            mu,
-        ),
-        "user_tags": seeded_mean(
-            tag_names or [], tag_cnts, tag_sums, seeds["tags"], mu
-        ),
-        "log_movie_count": math.log1p(int(movie_cnt)),
-    }
-    return inputs
+def mean_affinity(names, affinities):
+    if not names:
+        return GLOBAL_PRIOR
+    return sum(affinities.get(n, GLOBAL_PRIOR) for n in names) / len(names)
+
+
+def predicted_stars(film, names, stats, survey):
+    affinities = survey["affinities"]
+    movie_mean, log_count = stats
+    return (
+        raw_rating(
+            user_mean=survey["user_mean"],
+            movie_mean=movie_mean,
+            user_all_genres=mean_affinity(names, affinities["genres"]),
+            user_director=affinities["directors"].get(film["director"], GLOBAL_PRIOR),
+            user_actors=mean_affinity(film["actors"], affinities["actors"]),
+            user_decade=affinities["decades"].get(film["year"] // 10, GLOBAL_PRIOR),
+            user_tags=mean_affinity(film["tags"], affinities["tags"]),
+            log_movie_count=log_count,
+        )
+        + survey["offset"]
+    )
 
 
 ERA_RANGES = {
@@ -315,7 +136,7 @@ ANCHOR_STARS = {"loved": 5.0, "liked": 4.0, "meh": 2.0}
 ENGLISH_COUNTRIES = {"USA", "UK", "Canada", "Australia", "Ireland", "New Zealand"}
 
 MOVIE_GENRES_SQL = """
-SELECT mg.movie_id, array_agg(g.name)
+SELECT mg.movie_id, array_agg(g.name ORDER BY g.genre_id)
 FROM movie_genres mg
 JOIN genres g ON g.genre_id = mg.genre_id
 GROUP BY mg.movie_id
@@ -384,27 +205,10 @@ def add_seed(bucket: dict, key: str, stars: float) -> None:
     bucket[key] = (count + 1, total + float(stars))
 
 
-def top_piped(text: str, limit: int = 5) -> list[str]:
-    names = []
-    for part in (text or "").split("|"):
-        name = part.strip()
-        if name and name not in names:
-            names.append(name)
-        if len(names) >= limit:
-            break
-    return names
-
-
-def seeded_mean(names, counts, sums, bucket: dict, mu: float) -> float:
-    if not names:
-        return smooth_mean(0.0, 0, mu)
-    smoothed = []
-    for name, count, rating_sum in zip(names, counts or [], sums or []):
-        extra_count, extra_sum = bucket.get(name, (0, 0.0))
-        smoothed.append(
-            smooth_mean(float(rating_sum) + extra_sum, int(count) + extra_count, mu)
-        )
-    return sum(smoothed) / len(smoothed)
+def credit_names(text):
+    return tuple(
+        dict.fromkeys(name.strip() for name in (text or "").split("|") if name.strip())
+    )
 
 
 def read_survey(payload: dict) -> dict:
@@ -429,16 +233,26 @@ def read_survey(payload: dict) -> dict:
     }
 
 
-def article_key(title: str) -> str:
-    cleaned = " ".join(title.lower().split())
-    if cleaned.startswith("the "):
-        return f"{cleaned[4:]}, the"
-    if cleaned.endswith(", the"):
-        return f"the {cleaned[:-5]}"
-    return cleaned
+def title_key(title):
+    """Handle English articles and accents without fuzzy matching across years."""
+    normalized = unicodedata.normalize("NFKD", title.casefold().replace("’", "'"))
+    words = "".join(c for c in normalized if not unicodedata.combining(c))
+    return re.sub(r"^(.+), (the|a|an)$", r"\2 \1", " ".join(words.split()))
 
 
-def catalog_index(rows) -> tuple[dict, dict]:
+def title_keys(title):
+    # MovieLens appends alternate and original-language names in parentheses.
+    # A collision on any alias is ambiguous and never picks an arbitrary film.
+    keys = {title_key(title)}
+    base = title
+    while match := re.fullmatch(r"(.+?)\s+\(([^()]+)\)", base):
+        base, alias = match.groups()
+        keys.add(title_key(base))
+        keys.add(title_key(re.sub(r"^a\.k\.a\.\s+", "", alias, flags=re.IGNORECASE)))
+    return keys
+
+
+def catalog_index(rows, index_titles=True) -> tuple[dict, dict]:
     index = {}
     by_id = {}
     for movie_id, title, year, director, actors, tags, country in rows:
@@ -447,19 +261,23 @@ def catalog_index(rows) -> tuple[dict, dict]:
             "title": title,
             "year": year,
             "director": director,
-            "actors": top_piped(actors),
-            "tags": top_piped(tags),
+            "actors": credit_names(actors),
+            "tags": credit_names(tags),
             "country": country,
         }
         by_id[movie_id] = meta
-        for name in {title.lower(), article_key(title)}:
+        if not index_titles:
+            continue
+        for name in title_keys(title):
             key = (name, int(year))
             # Do not silently map an ambiguous title and year to the wrong film.
             index[key] = None if key in index else meta
     return index, by_id
 
 
-def apply_taste(survey: dict, genres_by_movie: dict[int, set], catalog: tuple) -> None:
+def apply_taste(
+    survey: dict, genres_by_movie: dict[int, set], catalog: tuple, saved=None
+) -> None:
     seeds = survey["seeds"]
     for genre in survey["top_genres"]:
         add_seed(seeds["genres"], genre, 4.5)
@@ -475,13 +293,22 @@ def apply_taste(survey: dict, genres_by_movie: dict[int, set], catalog: tuple) -
             continue
         if stars and movie_id in meta_by_id:
             rated_movies[movie_id] = stars
+    # Explicit answers take precedence, followed by imports and saved ratings.
+    # The user mean remains the mean of the saved ratings in the frozen model.
+    saved = saved or {}
+    survey["user_mean"] = smooth_mean(sum(saved.values()), len(saved))
+    explicit = set(rated_movies)
+    for movie_id, stars in saved.items():
+        if movie_id in meta_by_id:
+            rated_movies.setdefault(movie_id, stars)
     survey["seen_ids"].update(rated_movies)
     for movie_id, stars in rated_movies.items():
         meta = meta_by_id[movie_id]
         add_seed(seeds["directors"], meta["director"], stars)
-        for actor in meta["actors"]:
+        limit = 5 if movie_id in explicit else None
+        for actor in meta["actors"][:limit]:
             add_seed(seeds["actors"], actor, stars)
-        for tag in meta["tags"]:
+        for tag in meta["tags"][:limit]:
             add_seed(seeds["tags"], tag, stars)
         for genre in genres_by_movie.get(movie_id, set()):
             add_seed(seeds["genres"], genre, stars)
@@ -497,6 +324,13 @@ def apply_taste(survey: dict, genres_by_movie: dict[int, set], catalog: tuple) -
             add_seed(seeds["directors"], name, 5.0)
         elif kind == "actor":
             add_seed(seeds["actors"], name, 5.0)
+
+    survey["affinities"] = {
+        category: {
+            key: smooth_mean(total, count) for key, (count, total) in bucket.items()
+        }
+        for category, bucket in seeds.items()
+    }
 
 
 app.config["MAX_CONTENT_LENGTH"] = 4 * 1024 * 1024
@@ -561,10 +395,16 @@ def payload():
 @app.get("/api/genres")
 def genres():
     with transaction() as cur:
-        cur.execute("SELECT name FROM genres ORDER BY name")
+        cur.execute("""SELECT name FROM genres g WHERE EXISTS
+                (SELECT 1 FROM movie_genres mg WHERE mg.genre_id=g.genre_id)
+                ORDER BY name""")
         names = [r[0] for r in cur]
-        cur.execute("SELECT DISTINCT year FROM movies ORDER BY year")
-        years = [r[0] for r in cur]
+        cur.execute(
+            """SELECT year, bool_or(country=ANY(%s))
+                       FROM movies GROUP BY year ORDER BY year""",
+            (sorted(ENGLISH_COUNTRIES),),
+        )
+        years = dict(cur.fetchall())
         cur.execute(
             "SELECT EXISTS(SELECT FROM users WHERE browser_hash=%s)", (g.viewer,)
         )
@@ -576,21 +416,30 @@ def genres():
         )
         anchors = [dict(movie_id=mid, title=title) for mid, title in cur]
     eras = []
+    english_eras = []
     for key, (low, high) in ERA_RANGES.items():
         available = [y for y in years if low <= y <= high]
         if available:
+            if any(years[y] for y in available):
+                english_eras.append(key)
             left, right = available[0], available[-1]
             eras.append(
                 dict(id=key, label=str(left) if left == right else f"{left}–{right}")
             )
-    return jsonify(genres=names, eras=eras, returning=returning, anchors=anchors)
+    return jsonify(
+        genres=names,
+        eras=eras,
+        english_eras=english_eras,
+        returning=returning,
+        anchors=anchors,
+    )
 
 
-def catalog_for(cur):
+def catalog_for(cur, index_titles=True):
     cur.execute(
         "SELECT movie_id, title, year, director, actors, tags, country FROM movies"
     )
-    return catalog_index(cur.fetchall())
+    return catalog_index(cur, index_titles)
 
 
 def resolve_history(history, catalog, by_id):
@@ -600,17 +449,25 @@ def resolve_history(history, catalog, by_id):
         if not isinstance(item, dict):
             continue
         try:
-            stars = float(item["rating"])
-            if not 0.5 <= stars <= 5:
+            stars = item["rating"]
+            if (
+                type(stars) not in (float, int)
+                or not 0.5 <= stars <= 5
+                or (stars * 2) % 1
+            ):
                 continue
             if "movie_id" in item:
-                meta = by_id.get(int(item["movie_id"]))
+                meta = (
+                    by_id.get(item["movie_id"])
+                    if type(item["movie_id"]) is int
+                    else None
+                )
             else:
                 title = item["title"].strip()
-                year = int(item["year"])
-                meta = catalog.get((title.lower(), year)) or catalog.get(
-                    (article_key(title), year)
-                )
+                year = item["year"]
+                if type(year) is not int:
+                    continue
+                meta = catalog.get((title_key(title), year))
         except (TypeError, ValueError, KeyError, AttributeError):
             continue
         if meta:
@@ -653,12 +510,31 @@ def eligible_genres(genres, surveys):
 
 def recommend(cur, people, settings):
     surveys = [read_survey(p["survey"]) for p in people]
-    catalog = catalog_for(cur)
+    needs_titles = any(
+        "title" in item for survey in surveys for item in survey["history"]
+    )
+    catalog = catalog_for(cur, needs_titles)
     _, by_id = catalog
     cur.execute(MOVIE_GENRES_SQL)
-    genre_map = {row[0]: set(row[1]) for row in cur}
-    for survey in surveys:
-        apply_taste(survey, genre_map, catalog)
+    primary = {}
+    genre_map = {}
+    for mid, genres in cur:
+        primary[mid] = genres[0]
+        genre_map[mid] = set(genres)
+
+    # A single indexed lookup covers the whole group. Never materialize a second
+    # copy of all movie features for each returning viewer.
+    histories = {p["uid"]: {} for p in people if p.get("uid") is not None}
+    if histories:
+        cur.execute(
+            "SELECT user_id,movie_id,rating FROM ratings WHERE user_id=ANY(%s)",
+            (list(histories),),
+        )
+        for uid, mid, stars in cur:
+            histories[uid][mid] = stars
+    for person, survey in zip(people, surveys, strict=True):
+        apply_taste(survey, genre_map, catalog, histories.get(person.get("uid")))
+
     seen = set().union(*(s["seen_ids"] for s in surveys))
     allowed = {
         mid
@@ -668,80 +544,68 @@ def recommend(cur, people, settings):
         and year_allowed(film["year"], settings.get("eras", []))
         and (not settings.get("english_only") or film["country"] in ENGLISH_COUNTRIES)
     }
-    # Compute the data for an anonymous viewer only once per request.
-    rows = {}
-    for person, survey in zip(people, surveys):
-        if not allowed:
-            break
-        uid = person.get("uid") or -1
-        if uid not in rows:
-            cur.execute(
-                FEATURES_SQL + " WHERE m.movie_id=ANY(%s) AND rt.movie_id IS NULL",
-                (
-                    uid,
-                    uid,
-                    list(survey["seen_ids"]) if uid != -1 else [],
-                    uid,
-                    list(allowed),
-                ),
-            )
-            rows[uid] = {row[0]: row for row in cur}
-        allowed.intersection_update(rows[uid])
+    if not allowed:
+        return {"suggestions": [], "eligible": 0}
+    cur.execute(MOVIE_STATS_SQL, (list(allowed),))
+    # Only retain the best ten candidates and the best eligible favorite.
     ranked = []
-    favorite_matches = set()
-    for mid in allowed:
+    best_favorite = None
+    for mid, count, total in cur:
+        stats = smooth_mean(float(total), count), math.log1p(count)
+        film = by_id[mid]
         names = sorted(genre_map.get(mid, set()))
+        favorite = False
+
         reasons = []
         raw = []
-        for person, s in zip(people, surveys):
-            row = rows[person.get("uid") or -1][mid]
-            inputs = prediction_inputs(row, GLOBAL_PRIOR, s["seeds"])
-            raw.append(raw_rating(**inputs) + s["offset"])
+        for person, s in zip(people, surveys, strict=True):
+            raw.append(predicted_stars(film, names, stats, s))
             picked = sorted(s["top_genres"].intersection(names))
             if picked:
                 reasons.append(person["name"] + " · " + ", ".join(picked))
             for p in s["people"]:
-                if (p["kind"] == "director" and p["name"] == row[11]) or (
-                    p["kind"] == "actor" and p["name"] in (row[14] or [])
+                if (p["kind"] == "director" and p["name"] == film["director"]) or (
+                    p["kind"] == "actor" and p["name"] in film["actors"]
                 ):
-                    favorite_matches.add(mid)
+                    favorite = True
                     reasons.insert(0, f"{person['name']} picked {p['name']}")
         stars = [min(5.0, max(1.0, x)) for x in raw]
         avg, lowest, fit, penalty = group_score(stars)
         if penalty:
             reasons.insert(0, "Group adjustment for a prediction below 3")
         members = [
-            dict(name=p["name"], stars=round(x, 1)) for p, x in zip(people, stars)
+            dict(name=p["name"], stars=round(x, 1))
+            for p, x in zip(people, stars, strict=True)
         ]
-        ranked.append(
-            (
-                fit,
-                sum(raw) / len(raw),
-                dict(
-                    movie_id=mid,
-                    title=row[1],
-                    year=row[2],
-                    genre=row[3],
-                    genres=names,
-                    score=round(fit * 20, 1),
-                    group_stars=round(fit, 1),
-                    group_average=round(avg, 2),
-                    lowest=round(lowest, 2),
-                    members=members,
-                    explanation=" • ".join([f"{fit:.1f}★ group fit", *reasons[:3]]),
-                ),
-            )
+        item = (
+            fit,
+            sum(raw) / len(raw),
+            -mid,
+            favorite,
+            dict(
+                movie_id=mid,
+                title=film["title"],
+                year=film["year"],
+                genre=primary.get(mid),
+                genres=names,
+                score=round(fit * 20, 1),
+                group_stars=round(fit, 1),
+                group_average=round(avg, 2),
+                lowest=round(lowest, 2),
+                members=members,
+                explanation=" • ".join([f"{fit:.1f}★ group fit", *reasons[:3]]),
+            ),
         )
-    ranked.sort(key=lambda r: (-r[0], -r[1], r[2]["movie_id"]))
-    shortlist = [r[2] for r in ranked[:10]]
-    # Reserve the last slot for the best qualifying favorite if otherwise absent.
-    if favorite_matches and not any(
-        m["movie_id"] in favorite_matches for m in shortlist
-    ):
-        shortlist[-1] = next(
-            r[2] for r in ranked if r[2]["movie_id"] in favorite_matches
-        )
-    return {"suggestions": shortlist, "eligible": len(ranked)}
+        if len(ranked) < 10:
+            heapq.heappush(ranked, item)
+        else:
+            heapq.heappushpop(ranked, item)
+        if favorite and (best_favorite is None or item > best_favorite):
+            best_favorite = item
+    ranked.sort(reverse=True)
+    if best_favorite and not any(item[3] for item in ranked):
+        ranked[-1] = best_favorite
+    return {"suggestions": [item[4] for item in ranked], "eligible": len(allowed)}
 
 
 @app.post("/api/suggestions")
@@ -760,7 +624,7 @@ def suggestions():
             try:
                 uid = optional_user_id(entry.get("user_id"))
             except (TypeError, ValueError):
-                raise Problem("Invalid user ID.")
+                raise Problem("Invalid user ID.") from None
             # Only public sample IDs can be supplied explicitly.
             if uid is not None and not 0 < uid <= 2147483647:
                 raise Problem("Invalid user ID.")
@@ -782,36 +646,30 @@ def people():
     query = request.args.get("q", "").strip()
     if len(query) < 2:
         return jsonify({"people": []})
-    pattern = "%" + query + "%"
-    try:
-        conn = psycopg2.connect(database_url())
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT name, kind FROM (
-                        SELECT director AS name, 'director' AS kind, COUNT(*) AS n
-                        FROM movies
-                        WHERE director ILIKE %s
-                        GROUP BY director
-                        UNION ALL
-                        SELECT btrim(actor_name), 'actor', COUNT(*)
-                        FROM movies
-                        CROSS JOIN LATERAL unnest(string_to_array(actors, '|')) AS actor_name
-                        WHERE btrim(actor_name) ILIKE %s
-                        GROUP BY btrim(actor_name)
-                    ) matches
-                    WHERE name IS NOT NULL AND name <> ''
-                    ORDER BY n DESC, name
-                    LIMIT 8
-                    """,
-                    (pattern, pattern),
-                )
-                found = [{"name": row[0], "kind": row[1]} for row in cur.fetchall()]
-        finally:
-            conn.close()
-    except Exception:
-        return jsonify({"error": "Database unavailable"}), 500
+    # Treat names containing SQL pattern characters as literal text.
+    pattern = "%" + re.sub(r"([\\%_])", r"\\\1", query) + "%"
+    with transaction() as cur:
+        cur.execute(
+            """
+            SELECT name, kind FROM (
+                SELECT director AS name, 'director' AS kind, COUNT(*) AS n
+                FROM movies
+                WHERE director ILIKE %s
+                GROUP BY director
+                UNION ALL
+                SELECT btrim(actor_name), 'actor', COUNT(*)
+                FROM movies
+                CROSS JOIN LATERAL unnest(string_to_array(actors, '|')) AS actor_name
+                WHERE btrim(actor_name) ILIKE %s
+                GROUP BY btrim(actor_name)
+            ) matches
+            WHERE name IS NOT NULL AND name <> ''
+            ORDER BY n DESC, name
+            LIMIT 8
+            """,
+            (pattern, pattern),
+        )
+        found = [{"name": row[0], "kind": row[1]} for row in cur.fetchall()]
     return jsonify({"people": found})
 
 
@@ -820,9 +678,9 @@ def rate():
     data = payload()
     mid, stars = data.get("movie_id"), data.get("rating")
     if (
-        type(mid) != int
+        type(mid) is not int
         or not 0 < mid <= 2147483647
-        or type(stars) != int
+        or type(stars) is not int
         or not 1 <= stars <= 5
     ):
         raise Problem("Select a film and an integer rating from 1 to 5.")

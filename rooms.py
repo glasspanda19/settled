@@ -1,6 +1,7 @@
 """Invite-only movie nights, one row and one serialized writer per room."""
 
 import secrets
+
 from flask import g, jsonify, request
 from psycopg2.extras import Json
 
@@ -32,7 +33,7 @@ def validate_survey(raw):
         values = items(key, max_n)
         if any(not isinstance(x, str) or not x.strip() or len(x) > 60 for x in values):
             raise Problem("Invalid selection.")
-        clean[key] = list(dict.fromkeys(values))
+        clean[key] = list(dict.fromkeys(value.strip() for value in values))
     if set(clean["eras"]) - {"older", "1990s", "2000s", "2010s", "2020s"}:
         raise Problem("Choose a listed release period.")
     if set(clean["veto_genres"]) & set(clean["top_genres"]):
@@ -47,6 +48,7 @@ def validate_survey(raw):
             not isinstance(p, dict)
             or p.get("kind") not in ("director", "actor")
             or not isinstance(p.get("name"), str)
+            or not p["name"].strip()
             or len(p["name"]) > 160
         ):
             raise Problem("Choose an actor or director from the list.")
@@ -55,7 +57,7 @@ def validate_survey(raw):
     for a in items("anchors", 20):
         if (
             not isinstance(a, dict)
-            or type(a.get("movie_id")) != int
+            or type(a.get("movie_id")) is not int
             or a.get("rating") not in ("loved", "liked", "meh", "unseen")
         ):
             raise Problem("Check your movie answers.")
@@ -66,11 +68,12 @@ def validate_survey(raw):
             not isinstance(h, dict)
             or type(h.get("rating")) not in (int, float)
             or not 0.5 <= h["rating"] <= 5
+            or (h["rating"] * 2) % 1
         ):
             raise Problem("Check the rating scale in your file.")
-        if type(h.get("movie_id")) == int:
+        if type(h.get("movie_id")) is int:
             clean["history"].append(dict(movie_id=h["movie_id"], rating=h["rating"]))
-        elif isinstance(h.get("title"), str) and type(h.get("year")) == int:
+        elif isinstance(h.get("title"), str) and type(h.get("year")) is int:
             clean["history"].append(
                 dict(title=h["title"][:256], year=h["year"], rating=h["rating"])
             )
@@ -208,7 +211,11 @@ def act(cur, state, data, recommend, guest_id):
     elif action == "vote" and phase == "vote":
         movie = str(data.get("movie_id"))
         vote = data.get("vote")
-        if type(vote) != int or vote not in (-1, 0, 1) or movie not in totals(state):
+        if (
+            type(vote) is not int
+            or vote not in (-1, 0, 1)
+            or movie not in totals(state)
+        ):
             raise Problem("Choose a shortlisted movie and vote.")
         me["votes"][movie] = vote
     elif action == "lock" and phase == "vote":

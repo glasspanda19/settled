@@ -89,35 +89,41 @@ def enrich(folder, tmdb):
     return director, actors, country, data.get("original_language")
 
 
+def credits(row, folder, tmdb):
+    director, actors, country, language = enrich(folder, tmdb)
+    return (
+        director or row.get("director") or None,
+        actors or row.get("actors") or None,
+        country or row.get("country") or None,
+        language,
+    )
+
+
 def load(cur, path, folder):
     cur.execute("SELECT name,genre_id FROM genres")
     genres = dict(cur.fetchall())
-    cur.execute("SELECT movie_id,imdb_id,tmdb_id,external_count FROM movies")
+    cur.execute("""SELECT movie_id,imdb_id,tmdb_id,external_count,
+                       director,actors,country,original_language FROM movies""")
     existing = cur.fetchall()
     ids = {i for i, *_ in existing}
-    imdb = {str(i).removeprefix("tt").lstrip("0") for _, i, _, _ in existing if i}
-    tmdbs = {t for _, _, t, _ in existing if t}
-    added = {i: t for i, _, t, n in existing if n > 0}
+    imdb = {str(i).removeprefix("tt").lstrip("0") for _, i, *_ in existing if i}
+    tmdbs = {t for _, _, t, *_ in existing if t}
+    added = {(i, t): old for i, _, t, n, *old in existing if n > 0}
     movies, relations, details = [], [], []
     with path.open(encoding="utf-8", newline="") as source:
         for row in csv.DictReader(source):
             mid, t = int(row["movie_id"]), int(row["tmdb"])
             im = row["imdb"].lstrip("0")
 
-            def credits():
-                director, actors, country, language = enrich(folder, t)
-                return (
-                    director or row.get("director") or None,
-                    actors or row.get("actors") or None,
-                    country or row.get("country") or None,
-                    language,
-                )
-
-            if added.get(mid) == t:
-                if (folder and (folder / f"{t}.json").is_file()) or any(
-                    row.get(col) for col in ["director", "actors", "country"]
+            if (mid, t) in added:
+                # Avoid creating a new PostgreSQL row version on identical imports.
+                old = added[mid, t]
+                new = credits(row, folder, t)
+                if any(
+                    value is not None and value != prior
+                    for value, prior in zip(new, old, strict=True)
                 ):
-                    details.append((*credits(), mid))
+                    details.append((*new, mid))
                 continue
             if mid in ids or (im and im in imdb) or t in tmdbs:
                 continue
@@ -136,7 +142,7 @@ def load(cur, path, folder):
                     t,
                     int(row["n"]),
                     row["total"],
-                    *credits(),
+                    *credits(row, folder, t),
                 )
             )
             relations.extend((mid, g) for g in recognized)

@@ -38,7 +38,7 @@ python catalog_credits.py ../data/modern.csv ../data/with-credits.csv --hetrec .
 python -m tests.demo --archives ../data --catalog ../data/with-credits.csv
 ```
 
-The compiler streams ratings once. It keeps only a count and a sum per additional film, including half-stars. Defaults include releases since 2001 with at least 100 ratings, a recognized genre and a TMDB ID. Increase `--min-ratings` to reduce size. Without any credits file, use `--catalog ../data/modern.csv`. The importer skips collisions on MovieLens, IMDb or TMDB identifiers. Old titles and ratings remain intact. The demo uses the MovieLens links table to join HetRec by IMDb ID. Direct numeric joins across these sources can attach credits to the wrong film.
+The compiler streams ratings once. It keeps only a count and a sum per additional film, including half-stars. Defaults include releases since 2001 with at least 100 ratings, a recognized genre and a TMDB ID. Increase `--min-ratings` to reduce size. Without any credits file, use `--catalog ../data/modern.csv`. The importer skips collisions on MovieLens, IMDb or TMDB identifiers. A repeated import with identical credits leaves existing rows untouched. Old titles and ratings remain intact. The demo uses the MovieLens links table to join HetRec by IMDb ID. Direct numeric joins across these sources can attach credits to the wrong film.
 
 **Optional personal testing only.** The credits command also accepts `--imdb-dir PATH` containing the official [IMDb non-commercial datasets](https://developer.imdb.com/non-commercial-datasets/) `title.principals.tsv.gz` and `name.basics.tsv.gz`. Keep this output on your own machine. Exclude it from public deployments and shared databases. See [IMDb terms](https://help.imdb.com/article/imdb/general-information/can-i-use-imdb-data-in-my-software/G5JTRESSHJBBHTGX). Information courtesy of IMDb (https://www.imdb.com). Used with permission.
 
@@ -54,7 +54,7 @@ python -m playwright install chromium
 python -m pytest -q tests
 ```
 
-Run the frontend build before the browser test. Set `CHROMIUM_PATH` for an installed Chromium executable. The browser test covers two independent sessions, phone widths, imports, a group conflict, separate ballots, locks, refresh and rating feedback. The API and catalog tests use disposable PostgreSQL instances.
+Run the frontend build before the browser test. To repeat the walkthrough in another browser engine, install it with Playwright and set `TEST_BROWSER=firefox` or `TEST_BROWSER=webkit` when running pytest. Set `CHROMIUM_PATH` for an installed Chromium executable. The browser test covers two independent sessions, phone widths, imports, a group conflict, separate ballots, locks, refresh and rating feedback. The API and catalog tests use disposable PostgreSQL instances.
 
 ## Persistent local development
 
