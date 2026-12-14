@@ -14,16 +14,20 @@ For each participant with wanted genres, at least one must match. All participan
 4. Keep up to ten. If an eligible actor or director favorite is missing from the entire list, replace the last entry with the highest-ranked eligible favorite across the group. The displayed prediction stays unchanged.
 5. Order by net votes. Ties preserve the original shortlist order. Only the host can lock the current leader. Voting stays closed until the host unlocks or reopens.
 
-IMDb imports use the Your Rating column divided by two. Letterboxd ratings retain half stars. Match by title and year, ignore ambiguous matches, keep the last duplicate and let an explicit survey rating take precedence. Uploads preview how many films matched. The original CSV is never stored. A room accepts up to 2,000 matched ratings per participant. One-device mode accepts up to 20,000 rows per import, subject to the 4 MB JSON request limit.
+IMDb imports divide Your Rating by two. Letterboxd ratings retain half stars. The year must match. When both sources have an IMDb identifier, use the Const column to match localized titles. Otherwise use the title and year. Skip ambiguous matches, conflicting identifiers and rows with the wrong number of columns. Keep the last duplicate and give explicit survey ratings priority.
+
+The import preview shows match counts. The original CSV is never stored. A room accepts up to 2,000 matched ratings per participant. An oversized room import keeps the previous selection. One-device mode accepts up to 20,000 rows per import, subject to the 4 MB JSON request limit.
 
 ## State and privacy
 
 - One device uses POST /api/suggestions. Only the first viewer has the browser's saved rating history. Use separate devices for independent persistent profiles.
 - POST /api/rooms creates a room with up to 12 members. GET and POST /api/rooms/&lt;code&gt; read and change it. Room membership uses a random browser cookie. Anyone with the invitation can request to join during surveys. Avoid sharing the link publicly.
 - The host sets shared filters. Everyone submits before generation. Editing clears readiness. Reopening clears the shortlist and ballots, keeps the answers for editing and asks everyone to confirm again.
+- Guests opening a link while the room is full or voting has started see a waiting message. The join form appears automatically when the survey is open and space is available.
+- If a guest leaves during the survey, other viewers keep their submission status. Leaving during voting reopens the survey so the group can recalculate its picks. After a lock, departures preserve the winning film, original predictions and vote totals. The host can reopen the survey for the remaining group. A departing guest's private survey and ballot leave the room with them.
 - Polling checks for changes about every 2.2 seconds. Database row locks serialize writes. A round number rejects stale actions. The shared view shows names, readiness, individual predictions, relevant match reasons and totals. A member receives only their own raw answers and votes.
 - Rooms expire after 24 hours. Closing deletes the row immediately. The next creation purges expired rows. A periodic purge can be added before large-scale use.
-- Saving a rating creates or updates a browser profile with a 90-day cookie. Forgetting disconnects the profile. Ratings remain in the aggregate. Losing the host cookie loses control of that room.
+- Saving a rating creates or updates a browser profile with a 90-day cookie. The winner panel reads only that browser's rating from GET /api/rate/&lt;movie_id&gt;. A failed read offers a retry before editing. Forgetting disconnects the profile. Ratings remain in the aggregate. Losing the host cookie loses control of that room.
 
 ## Local review evidence
 
