@@ -5,6 +5,8 @@ import secrets
 from flask import g, jsonify, request
 from psycopg2.extras import Json
 
+ROOM_CAPACITY = 12
+
 
 class Problem(Exception):
     def __init__(self, message, status=400):
@@ -74,9 +76,14 @@ def validate_survey(raw):
         if type(h.get("movie_id")) is int:
             clean["history"].append(dict(movie_id=h["movie_id"], rating=h["rating"]))
         elif isinstance(h.get("title"), str) and type(h.get("year")) is int:
-            clean["history"].append(
-                dict(title=h["title"][:256], year=h["year"], rating=h["rating"])
-            )
+            entry = {
+                "title": h["title"][:256],
+                "year": h["year"],
+                "rating": h["rating"],
+            }
+            if "imdb_id" in h:
+                entry["imdb_id"] = h["imdb_id"]
+            clean["history"].append(entry)
         else:
             raise Problem("Check the title and year in your file.")
     return clean
@@ -113,6 +120,7 @@ def public(code, state):
         version=state["version"],
         joined=bool(me),
         count=len(people),
+        full=len(people) >= ROOM_CAPACITY,
     )
     if me:
         info.update(
@@ -126,15 +134,19 @@ def public(code, state):
             suggestions=state["suggestions"],
             eligible=state.get("eligible"),
             locked=state["locked"],
-            totals=totals(state),
+            totals=state.get("final_totals") or totals(state),
+            finalized="final_totals" in state,
             round=state["round"],
         )
+        if info["eligible"] == 0:
+            info["empty_reason"] = state.get("empty_reason")
         shared = people[0]["survey"] or {}
         info["settings"] = {k: shared.get(k) for k in ["eras", "english_only"]}
     return jsonify(info)
 
 
 def reopen(state):
+    state.pop("final_totals", None)
     state.update(phase="survey", suggestions=[], locked=None, eligible=None)
     state["round"] += 1
     for person in state["members"]:
@@ -151,7 +163,7 @@ def act(cur, state, data, recommend, guest_id):
             return
         if state["phase"] != "survey":
             raise Problem("The host needs to reopen the survey first.", 409)
-        if len(people) >= 12:
+        if len(people) >= ROOM_CAPACITY:
             raise Problem("The room is full.")
         new = member(data.get("name"))
         if any(p["name"].casefold() == new["name"].casefold() for p in people):
@@ -176,8 +188,15 @@ def act(cur, state, data, recommend, guest_id):
     elif action == "leave":
         if me == people[0]:
             raise Problem("The host can end the room.")
+        # Keep the original result after departure without retaining the
+        # departing member's survey, browser identifier or individual ballot.
+        if phase == "locked" and "final_totals" not in state:
+            state["final_totals"] = totals(state)
         people.remove(me)
-        reopen(state)
+        if phase == "vote":
+            reopen(state)
+        elif phase == "survey":
+            state["eligible"] = None
     elif action == "remove" and phase == "survey":
         target = next((p for p in people[1:] if p["id"] == data.get("id")), None)
         if not target:
@@ -226,6 +245,8 @@ def act(cur, state, data, recommend, guest_id):
         state.update(phase="locked", locked=int(leader))
         state["round"] += 1
     elif action == "unlock" and phase == "locked":
+        if "final_totals" in state:
+            raise Problem("The group changed. Reopen the survey to vote again.", 409)
         state.update(phase="vote", locked=None)
         state["round"] += 1
     else:

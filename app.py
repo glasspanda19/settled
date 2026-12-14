@@ -17,7 +17,7 @@ import psycopg2
 from flask import Flask, g, jsonify, request, send_from_directory
 
 from model.rating_model import GLOBAL_PRIOR, raw_rating, smooth_mean
-from rooms import Problem, register_rooms, validate_survey, viewer_name
+from rooms import ROOM_CAPACITY, Problem, register_rooms, validate_survey, viewer_name
 
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT / "frontend" / "dist"
@@ -255,7 +255,7 @@ def title_keys(title):
 def catalog_index(rows, index_titles=True) -> tuple[dict, dict]:
     index = {}
     by_id = {}
-    for movie_id, title, year, director, actors, tags, country in rows:
+    for movie_id, title, year, director, actors, tags, country, *extra in rows:
         meta = {
             "movie_id": movie_id,
             "title": title,
@@ -268,6 +268,13 @@ def catalog_index(rows, index_titles=True) -> tuple[dict, dict]:
         by_id[movie_id] = meta
         if not index_titles:
             continue
+        # MovieLens stores digits, sometimes without leading zeroes. IMDb
+        # exports use a tt prefix. Keep ambiguous identifiers unmatchable.
+        raw_id = str(extra[0] or "").strip().removeprefix("tt") if extra else ""
+        if re.fullmatch(r"[0-9]{1,10}", raw_id) and int(raw_id):
+            imdb = "tt" + raw_id.zfill(7)
+            meta["imdb_id"] = imdb
+            index[imdb] = None if imdb in index else meta
         for name in title_keys(title):
             key = (name, int(year))
             # Do not silently map an ambiguous title and year to the wrong film.
@@ -437,7 +444,7 @@ def genres():
 
 def catalog_for(cur, index_titles=True):
     cur.execute(
-        "SELECT movie_id, title, year, director, actors, tags, country FROM movies"
+        "SELECT movie_id, title, year, director, actors, tags, country, imdb_id FROM movies"
     )
     return catalog_index(cur, index_titles)
 
@@ -465,9 +472,19 @@ def resolve_history(history, catalog, by_id):
             else:
                 title = item["title"].strip()
                 year = item["year"]
-                if type(year) is not int:
+                if not title or type(year) is not int:
                     continue
-                meta = catalog.get((title_key(title), year))
+                imdb = item.get("imdb_id")
+                if imdb is not None and not re.fullmatch(r"tt[0-9]{7,10}", imdb):
+                    continue
+                if imdb in catalog:
+                    meta = catalog[imdb]
+                    if meta and meta["year"] != year:
+                        continue
+                else:
+                    meta = catalog.get((title_key(title), year))
+                    if imdb and meta and meta.get("imdb_id"):
+                        continue  # A known, conflicting ID rules out a title match.
         except (TypeError, ValueError, KeyError, AttributeError):
             continue
         if meta:
@@ -536,16 +553,33 @@ def recommend(cur, people, settings):
         apply_taste(survey, genre_map, catalog, histories.get(person.get("uid")))
 
     seen = set().union(*(s["seen_ids"] for s in surveys))
-    allowed = {
-        mid
-        for mid, film in by_id.items()
-        if mid not in seen
-        and eligible_genres(genre_map.get(mid, set()), surveys)
-        and year_allowed(film["year"], settings.get("eras", []))
-        and (not settings.get("english_only") or film["country"] in ENGLISH_COUNTRIES)
-    }
+
+    def matches(mid):
+        film = by_id[mid]
+        return (
+            eligible_genres(genre_map.get(mid, set()), surveys)
+            and year_allowed(film["year"], settings.get("eras", []))
+            and (
+                not settings.get("english_only") or film["country"] in ENGLISH_COUNTRIES
+            )
+        )
+
+    allowed = {mid for mid in by_id if mid not in seen and matches(mid)}
     if not allowed:
-        return {"suggestions": [], "eligible": 0}
+        vetoes = set().union(*(s["veto_genres"] for s in surveys))
+        if any(s["top_genres"] and s["top_genres"] <= vetoes for s in surveys):
+            reason = (
+                "All of one viewer’s picks were vetoed. Change a Want or Veto choice."
+            )
+        elif any(matches(mid) for mid in seen if mid in by_id):
+            reason = (
+                "All matching films were already rated. Try another genre or period."
+            )
+        elif settings.get("english_only"):
+            reason = "Try a wider period, fewer genre rules or turning off the country filter."
+        else:
+            reason = "Widen the period or change a genre choice."
+        return {"suggestions": [], "eligible": 0, "empty_reason": reason}
     cur.execute(MOVIE_STATS_SQL, (list(allowed),))
     # Only retain the best ten candidates and the best eligible favorite.
     ranked = []
@@ -612,8 +646,8 @@ def recommend(cur, people, settings):
 def suggestions():
     data = payload()
     group = data.get("group", [])
-    if not isinstance(group, list) or len(group) > 11:
-        raise Problem("Use up to 12 viewers.")
+    if not isinstance(group, list) or len(group) >= ROOM_CAPACITY:
+        raise Problem(f"Use up to {ROOM_CAPACITY} viewers.")
     people = []
     with transaction() as cur:
         for index, entry in enumerate([data, *group]):
@@ -671,6 +705,20 @@ def people():
         )
         found = [{"name": row[0], "kind": row[1]} for row in cur.fetchall()]
     return jsonify({"people": found})
+
+
+@app.get("/api/rate/<int:movie_id>")
+def saved_rating(movie_id):
+    if not 0 < movie_id <= 2147483647:
+        raise Problem("Invalid movie ID.")
+    with transaction() as cur:
+        cur.execute(
+            """SELECT rating FROM ratings JOIN users USING(user_id)
+               WHERE browser_hash=%s AND movie_id=%s""",
+            (g.viewer, movie_id),
+        )
+        row = cur.fetchone()
+    return jsonify(rating=int(row[0]) if row else None)
 
 
 @app.post("/api/rate")
