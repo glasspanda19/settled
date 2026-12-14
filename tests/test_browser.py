@@ -1,9 +1,11 @@
 """Run against the production build, two isolated Chromium sessions and temporary PostgreSQL."""
 
-from threading import Thread
 import os
-from playwright.sync_api import sync_playwright, expect
+from threading import Thread
+
+from playwright.sync_api import expect, sync_playwright
 from werkzeug.serving import make_server
+
 from app import app
 from tests.local_pg import temporary_database
 
@@ -14,11 +16,14 @@ def click(page, label):
 
 def walkthrough(base, screens=None):
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH"))
+        engine = os.getenv("TEST_BROWSER", "chromium")
+        browser = getattr(pw, engine).launch(
+            executable_path=os.getenv("CHROMIUM_PATH") if engine == "chromium" else None
+        )
         errors = []
 
         def page(w, h):
-            p = browser.new_page(viewport={"width": w, "height": h})
+            p = browser.new_context(viewport={"width": w, "height": h}).new_page()
             p.route(
                 "**/*",
                 lambda r: (
@@ -58,6 +63,11 @@ def walkthrough(base, screens=None):
         host.get_by_text(
             "1 matched · 1 unmatched · 1 duplicates", exact=False
         ).wait_for()
+        host.locator("input[type=file]").set_input_files(
+            {"name": "invalid.csv", "mimeType": "text/csv", "buffer": b"Bad file"}
+        )
+        host.get_by_text("Kept your previous import.", exact=False).wait_for()
+        expect(host.get_by_text("1 matched · 1 unmatched", exact=False)).to_be_visible()
         click(host, "Clear import")
         click(host, "+ Add group member")
         click(host, "Veto · 0/3")
@@ -84,8 +94,22 @@ def walkthrough(base, screens=None):
         guest.set_viewport_size({"width": 390, "height": 844})
         click(host, "Comedy")
         click(host, "Submit survey")
+        # Same profile, two tabs. Once one submits, the other must show those answers.
+        sibling = guest.context.new_page()
+        sibling.route(
+            "**/*",
+            lambda r: (
+                r.continue_() if r.request.url.startswith(base + "/") else r.abort()
+            ),
+        )
+        sibling.goto(link)
+        sibling.get_by_text("What would you watch?").wait_for(timeout=9000)
         click(guest, "Comedy")
         click(guest, "Submit survey")
+        expect(
+            sibling.get_by_role("button", name="✓ Comedy", exact=True)
+        ).to_be_disabled(timeout=8000)
+        sibling.close()
         expect(
             host.get_by_role("button", name="Find movies", exact=True)
         ).to_be_enabled()
@@ -105,6 +129,10 @@ def walkthrough(base, screens=None):
             guest.screenshot(path=screens / "vote.png")
         guest.locator(".card").nth(1).get_by_text("Upvote", exact=True).click()
         host.get_by_text("Net votes +1").first.wait_for()
+        guest.reload()
+        expect(guest.locator(".card").first.get_by_text("Upvote")).to_have_attribute(
+            "aria-pressed", "true"
+        )
         expect(host.locator(".card").first.get_by_text("Upvote")).to_have_attribute(
             "aria-pressed", "false"
         )

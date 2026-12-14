@@ -8,7 +8,7 @@ from zipfile import ZipFile
 import pytest
 
 from catalog_credits import attach
-from extend_catalog import compile_catalog, load, enrich
+from extend_catalog import compile_catalog, enrich, load
 from tests.local_pg import temporary_database
 
 
@@ -78,6 +78,11 @@ def test_repeat_load_and_metadata(tmp_path, compiled):
             )
         )
         load(cur, compiled, tmp_path)
+        cur.execute("SELECT ctid FROM movies WHERE movie_id=2")
+        original = cur.fetchone()
+        load(cur, compiled, tmp_path)
+        cur.execute("SELECT ctid FROM movies WHERE movie_id=2")
+        assert cur.fetchone() == original
         cur.execute("SELECT count(*), (SELECT count(*) FROM ratings) FROM movies")
         assert cur.fetchone() == (11, 10)
         cur.execute(

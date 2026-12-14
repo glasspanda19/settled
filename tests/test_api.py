@@ -1,10 +1,21 @@
 """Exercise the public API on an isolated sample database."""
 
+import math
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from app import app, group_score, read_survey, apply_taste, catalog_index
-from tests.local_pg import temporary_database, ROOT
+
+from app import (
+    app,
+    apply_taste,
+    catalog_index,
+    group_score,
+    predicted_stars,
+    read_survey,
+    resolve_history,
+)
+from model.rating_model import predict_rating, smooth_mean
+from tests.local_pg import ROOT, temporary_database
 
 
 @pytest.fixture(scope="module")
@@ -274,3 +285,131 @@ def test_expiry(client, db):
     with db, db.cursor() as cur:
         cur.execute("SELECT count(*) FROM watch_rooms WHERE code=%s", (code,))
         assert cur.fetchone() == (0,)
+
+
+@pytest.mark.parametrize(
+    "stored,imported",
+    [
+        ("Beautiful Mind, A", "A Beautiful Mind"),
+        ("Education, An", "An Education"),
+        ("Spirited Away (Sen to Chihiro no kamikakushi)", "Spirited Away"),
+        ("Amelie (Fabuleux destin d'Amélie Poulain, Le)", "Amélie"),
+        ("Alias (a.k.a. Other Name)", "Other Name"),
+        ("It's a Movie", "It’s a   Movie"),
+    ],
+)
+def test_title_variants_keep_year(stored, imported):
+    catalog, by_id = catalog_index([(4, stored, 2001, None, None, None, None)])
+    ratings, report = resolve_history(
+        [dict(title=imported, year=y, rating=3.5) for y in [2001, 2002]], catalog, by_id
+    )
+    assert ratings == {4: 3.5} and report["unmatched"] == 1
+
+
+def test_ambiguous_alias_is_not_a_match():
+    catalog, by_id = catalog_index(
+        [
+            (4, "Title (Other)", 1998, None, None, None, None),
+            (7, "Other", 1998, None, None, None, None),
+        ]
+    )
+    ratings, report = resolve_history(
+        [dict(title="Other", year=1998, rating=4)], catalog, by_id
+    )
+    assert ratings == {} and report["unmatched"] == 1
+
+
+def test_country_coverage_and_available_genres(client):
+    data = client.get("/api/genres").json
+    assert data["english_eras"] == ["1990s"]
+    assert "Comedy" in data["genres"] and "Musical" not in data["genres"]
+
+
+def test_history_precedence_and_frozen_model():
+    catalog = catalog_index(
+        [
+            (1, "One", 1993, "D", "A|B", "T", None),
+            (2, "Two", 1997, "D", "A|C", "T", None),
+        ]
+    )
+    survey = read_survey(
+        dict(
+            history=[dict(movie_id=1, rating=3.5)],
+            anchors=[dict(movie_id=1, rating="loved")],
+        )
+    )
+    apply_taste(survey, {1: {"Comedy"}, 2: {"Comedy"}}, catalog, {1: 1, 2: 2})
+    assert survey["seen_ids"] == {1, 2}
+    assert survey["seeds"]["actors"]["A"] == (2, 7.0)
+    assert survey["seeds"]["actors"]["B"] == (1, 5.0)
+    assert survey["seeds"]["directors"]["D"] == (2, 7.0)
+    expected = predict_rating(
+        user_mean=smooth_mean(3, 2),
+        movie_mean=smooth_mean(365, 100),
+        user_all_genres=smooth_mean(7, 2),
+        user_director=smooth_mean(7, 2),
+        user_actors=(smooth_mean(7, 2) + smooth_mean(2, 1)) / 2,
+        user_decade=smooth_mean(7, 2),
+        user_tags=smooth_mean(7, 2),
+        log_movie_count=math.log1p(100),
+    )
+    actual = predicted_stars(
+        catalog[1][2], ["Comedy"], (smooth_mean(365, 100), math.log1p(100)), survey
+    )
+    assert actual == pytest.approx(expected)
+
+
+def test_room_capacity_and_simultaneous_ballots(client):
+    clients = [client] + [app.test_client() for _ in range(11)]
+    url = (
+        "/api/rooms/"
+        + client.post("/api/rooms", json={"name": "Viewer 0"}).json["code"]
+    )
+
+    def run(i, action, round=1, **data):
+        out = clients[i].post(url, json=dict(action=action, round=round, **data))
+        assert out.status_code == 200, out.json
+        return out.json
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(lambda i: run(i, "join", name=f"Viewer {i}"), range(1, 12)))
+        assert (
+            app.test_client()
+            .post(url, json=dict(action="join", name="One more"))
+            .status_code
+            == 400
+        )
+        list(pool.map(lambda i: run(i, "submit", survey={}), range(12)))
+        room = run(0, "generate")
+        assert room["count"] == 12 and len(room["suggestions"][0]["members"]) == 12
+        movie = room["suggestions"][0]["movie_id"]
+        for mode, expected in [("yes", 12), ("split", 0), ("clear", 0)]:
+
+            def cast(i, mode=mode):
+                return run(
+                    i,
+                    "vote",
+                    round=room["round"],
+                    movie_id=movie,
+                    vote=0
+                    if mode == "clear"
+                    else (1 if mode == "yes" or i % 2 else -1),
+                )
+
+            list(pool.map(cast, range(12)))
+            assert client.get(url).json["totals"][str(movie)] == expected
+        assert all(c.get(url).json["votes"][str(movie)] == 0 for c in clients)
+    run(0, "close", round=room["round"])
+
+
+def test_database_error_and_recovery(client, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setenv("DATABASE_URL", "invalid connection setting")
+        for path in ["/api/sample", "/api/genres", "/api/ids", "/api/people?q=weaver"]:
+            response = client.get(path)
+            assert response.status_code == 503
+            assert response.json == {
+                "error": "Database unavailable. Try again shortly."
+            }
+    assert client.get("/api/genres").status_code == 200
+    assert client.get("/api/people", query_string={"q": "__"}).json == {"people": []}
