@@ -96,6 +96,14 @@ export default function Room({ code, catalog, onSaved }) {
     pending = useRef(false);
   function accept(next) {
     if (next.unchanged || current.current?.version > next.version) return;
+    if (
+      current.current &&
+      !current.current.joined &&
+      (next.joined ||
+        current.current.phase !== next.phase ||
+        current.current.full !== next.full)
+    )
+      report("");
     // A second tab in the same browser can submit on this viewer's behalf.
     // Reflect the accepted survey while ready, and preserve local edits otherwise.
     if (!next.joined) draft(null);
@@ -196,18 +204,40 @@ export default function Room({ code, catalog, onSaved }) {
         <a href="/">Back to Settled</a>
       </>
     );
-  if (!room.joined)
+  if (!room.joined) {
+    const waiting =
+      room.phase === "locked"
+        ? "The group has already picked a movie."
+        : room.phase === "vote"
+          ? "Voting is underway."
+          : room.full
+            ? "This room is full."
+            : "";
     return (
-      <>
+      <div className="stack">
         {status}
-        <NameForm
-          host={room.host}
-          busy={busy}
-          submit={(name) => send("join", { name })}
-        />
+        {waiting ? (
+          <section role="status" className="panel waiting">
+            <h2>{room.host}’s room</h2>
+            <p>
+              {waiting}{" "}
+              {room.phase === "survey"
+                ? "You can join when a spot opens."
+                : "Ask the host to reopen the survey."}
+            </p>
+            <p className="hint">This page updates automatically.</p>
+          </section>
+        ) : (
+          <NameForm
+            host={room.host}
+            busy={busy}
+            submit={(name) => send("join", { name })}
+          />
+        )}
         <a href="/">Back to Settled</a>
-      </>
+      </div>
     );
+  }
   const me = room.members.find((m) => m.id === room.me);
   const ready = room.members.every((m) => m.ready);
   const editing = room.phase === "survey";
@@ -227,7 +257,9 @@ export default function Room({ code, catalog, onSaved }) {
               window.confirm(
                 room.isHost
                   ? "Close this room for everyone?"
-                  : "Leave this room? Voting will reset.",
+                  : room.phase === "vote"
+                    ? "Leave this room? Voting will reset for everyone."
+                    : "Leave this room?",
               )
             )
               send(room.isHost ? "close" : "leave");
@@ -239,6 +271,13 @@ export default function Room({ code, catalog, onSaved }) {
       {status}
       {editing ? (
         <>
+          {room.eligible === 0 && (
+            <p className="alert" role="status">
+              No matches.{" "}
+              {room.empty_reason || "Try a wider period or fewer requirements."}{" "}
+              Select Edit answers to try again.
+            </p>
+          )}
           {room.isHost && <Invite code={code} />}
           <section className="panel">
             <h2>Who's in?</h2>
@@ -274,12 +313,6 @@ export default function Room({ code, catalog, onSaved }) {
               </p>
             )}
           </section>
-          {room.eligible === 0 && (
-            <p className="alert" role="status">
-              No film matches everyone’s choices. Try a wider period or fewer
-              requirements, then submit any changes.
-            </p>
-          )}
           <fieldset disabled={busy || reading || me.ready} className="stack">
             {room.isHost && (
               <Period
@@ -290,6 +323,7 @@ export default function Room({ code, catalog, onSaved }) {
               />
             )}
             <Taste
+              inRoom
               genres={catalog.genres}
               anchors={catalog.anchors}
               profile={profile}

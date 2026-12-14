@@ -29,6 +29,13 @@ function People({ values, set }) {
     [msg, note] = useState(""),
     [active, focus] = useState(0);
   const [retry, again] = useState(0);
+  const menu = useRef(null);
+  useEffect(() => {
+    if (!list.length) return;
+    // Keyboard focus stays in the input, so the browser does not scroll the option.
+    menu.current.scrollIntoView({ block: "nearest" });
+    menu.current.children[active]?.scrollIntoView({ block: "nearest" });
+  }, [list, active]);
   useEffect(() => {
     const controller = new AbortController();
     const name = query.trim();
@@ -102,6 +109,7 @@ function People({ values, set }) {
         />
       </label>
       <div
+        ref={menu}
         id="suggested-names"
         role="listbox"
         aria-label="People"
@@ -145,7 +153,7 @@ function People({ values, set }) {
   );
 }
 
-function Import({ profile, change, onBusy }) {
+function Import({ profile, change, onBusy, inRoom }) {
   const [message, note] = useState(""),
     file = useRef(null);
   async function load(event) {
@@ -158,6 +166,11 @@ function Import({ profile, change, onBusy }) {
         throw new Error("Choose a CSV under 8 MB.");
       const { history, invalid, source } = parseRatings(await selected.text());
       const { history: matched, report } = await api("import", { history });
+      if (inRoom && matched.length > 2000)
+        throw new Error(
+          matched.length.toLocaleString() +
+            " titles matched. Choose a smaller file with up to 2,000 matches for a room.",
+        );
       const summary =
         source +
         " · " +
@@ -192,8 +205,10 @@ function Import({ profile, change, onBusy }) {
         <input ref={file} type="file" accept=".csv,text/csv" onChange={load} />
       </label>
       <p className="hint">
-        We match title and year. IMDb’s “Your Rating” is divided by two. Your
-        answers below take priority.
+        We check the year and match by IMDb ID when available, otherwise by
+        title. IMDb’s “Your Rating” is divided by two. Your answers below take
+        priority.
+        {inRoom && " Rooms allow up to 2,000 matched films per person."}
       </p>
       {message && <p role="status">{message}</p>}
       {(profile.summary || profile.history.length > 0) && (
@@ -274,7 +289,14 @@ export function Period({ eras, englishEras, value, change }) {
   );
 }
 
-export default function Taste({ profile, change, genres, anchors, onBusy }) {
+export default function Taste({
+  profile,
+  change,
+  genres,
+  anchors,
+  onBusy,
+  inRoom,
+}) {
   const { veto_genres: veto, top_genres: want } = profile;
   const [kind, setKind] = useState("top_genres");
   const picking = kind === "top_genres",
@@ -353,7 +375,12 @@ export default function Taste({ profile, change, genres, anchors, onBusy }) {
           such film in the shortlist.
         </p>
         <People values={profile.people} set={(people) => change({ people })} />
-        <Import profile={profile} change={change} onBusy={onBusy} />
+        <Import
+          profile={profile}
+          change={change}
+          onBusy={onBusy}
+          inRoom={inRoom}
+        />
       </details>
       <details>
         <summary>

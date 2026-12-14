@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 
 function title(text) {
@@ -7,11 +7,28 @@ function title(text) {
 
 function LogRating({ movie, onSaved }) {
   const [stars, rate] = useState(4),
+    [saved, setSaved] = useState(undefined),
+    [attempt, retry] = useState(0),
     [message, say] = useState(""),
     [saving, busy] = useState(false);
   const pending = useRef(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    say("");
+    api("rate/" + movie.movie_id, undefined, controller.signal)
+      .then(({ rating }) => {
+        if (controller.signal.aborted) return;
+        setSaved(rating);
+        rate(rating ?? 4);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) say("Couldn’t load your rating.");
+      });
+    return () => controller.abort();
+  }, [movie.movie_id, attempt]);
+
   async function save() {
-    if (pending.current) return;
+    if (pending.current || saved === undefined || stars === saved) return;
     pending.current = true;
     busy(true);
     try {
@@ -19,7 +36,8 @@ function LogRating({ movie, onSaved }) {
         movie_id: movie.movie_id,
         rating: stars,
       });
-      say("Saved " + data.rating + "★ for " + title(movie.title) + ".");
+      setSaved(data.rating);
+      say("");
       onSaved();
     } catch (e) {
       say(e.message);
@@ -33,29 +51,52 @@ function LogRating({ movie, onSaved }) {
       <p className="eyebrow">Tonight’s pick</p>
       <h2>{title(movie.title)}</h2>
       <p>After you watch, save a rating for this browser.</p>
-      <div className="line">
-        <label>
-          Stars{" "}
-          <select
-            disabled={saving}
-            value={stars}
-            onChange={(e) => {
-              rate(Number(e.target.value));
-              say("");
-            }}
+      {saved === undefined ? (
+        <div className="line">
+          <span role="status">{message || "Loading your rating…"}</span>
+          {message && (
+            <button onClick={() => retry((x) => x + 1)}>Retry</button>
+          )}
+        </div>
+      ) : (
+        <div className="line">
+          <label>
+            Stars{" "}
+            <select
+              disabled={saving}
+              value={stars}
+              onChange={(e) => {
+                rate(Number(e.target.value));
+                say("");
+              }}
+            >
+              {[1, 2, 3, 4, 5].map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            disabled={saving || stars === saved}
+            onClick={save}
+            className="primary"
           >
-            {[1, 2, 3, 4, 5].map((n) => (
-              <option key={n} value={n}>
-                {n}
-              </option>
-            ))}
-          </select>
-        </label>
-        <button disabled={saving} onClick={save} className="primary">
-          {saving ? "Saving…" : "Save rating"}
-        </button>
-      </div>
-      <span role="status">{message}</span>
+            {saving
+              ? "Saving…"
+              : saved === null
+                ? "Save rating"
+                : "Update rating"}
+          </button>
+        </div>
+      )}
+      {saved !== undefined && (
+        <span role="status">
+          {message ||
+            (saved !== null &&
+              "Saved " + saved + "★ for " + title(movie.title) + ".")}
+        </span>
+      )}
     </div>
   );
 }
@@ -115,7 +156,14 @@ export default function Shortlist({ result, room, send, back, busy, onSaved }) {
           </select>
         </label>
       )}
-      {canEdit && (
+      {room?.finalized && (
+        <p role="status" className="hint">
+          Someone left after the pick was locked. These scores and votes reflect
+          the original group.
+          {canEdit && " Reopen the survey to vote with the current group."}
+        </p>
+      )}
+      {canEdit && !room?.finalized && (
         <div className="decision">
           {selected ? (
             <button

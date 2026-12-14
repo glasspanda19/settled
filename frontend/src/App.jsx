@@ -123,7 +123,8 @@ function Quick({ catalog, onSaved }) {
           <span role="alert">{error}</span>
         ) : result ? (
           <span role="status">
-            No matches. Widen the period or remove a genre requirement.
+            No matches.{" "}
+            {result.empty_reason || "Try a wider period or fewer requirements."}
           </span>
         ) : (
           <span>

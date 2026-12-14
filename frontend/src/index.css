@@ -287,6 +287,8 @@ input:not([type="checkbox"]) {
   z-index: 4;
   width: 100%;
   max-height: 360px;
+  max-height: min(360px, 42dvh);
+  scroll-margin-block: 12px;
   overflow: auto;
 }
 .menu button {
@@ -296,11 +298,19 @@ input:not([type="checkbox"]) {
   border: none;
   background: transparent;
 }
-.menu button[aria-selected="true"],
-.menu button:hover {
+@media (hover: hover) {
+  .menu button:hover {
+    background: #37332b;
+  }
+}
+.menu button[aria-selected="true"] {
   background: #4e3d20;
+  color: var(--gold);
 }
 .search .line:not(:empty) {
+  margin-top: 10px;
+}
+.import [role="status"] {
   margin-top: 10px;
 }
 .dock {

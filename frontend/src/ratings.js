@@ -14,8 +14,12 @@ export function parseRatings(text) {
   if ([title, year, rating].includes(undefined))
     throw new Error("Include Title or Name, Year, and Rating or Your Rating.");
   const imdb = fields[rating] === "your rating";
+  const identifier = imdb ? column("const") : undefined;
   const history = [];
   for (const row of rows) {
+    if (row.length !== headers.length) continue;
+    const id = identifier === undefined ? "" : row[identifier].trim();
+    if (id && !/^tt[0-9]{7,10}$/.test(id)) continue;
     const name = row[title]?.trim(),
       y = Number(row[year]),
       r = Number(row[rating]);
@@ -24,7 +28,9 @@ export function parseRatings(text) {
       : Number.isInteger(r * 2) && r >= 0.5 && r <= 5;
     if (!name || !Number.isInteger(y) || y < 1870 || y > 2100 || !valid)
       continue;
-    history.push({ title: name, year: y, rating: imdb ? r / 2 : r });
+    const entry = { title: name, year: y, rating: imdb ? r / 2 : r };
+    if (id) entry.imdb_id = id;
+    history.push(entry);
   }
   if (!history.length)
     throw new Error("No valid ratings. Check the years and rating scale.");
