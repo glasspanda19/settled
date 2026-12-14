@@ -169,11 +169,17 @@ function Import({ profile, change, onBusy }) {
         " duplicates · " +
         invalid +
         " invalid";
+      if (!matched.length && profile.history.length) {
+        note(summary + ". Kept your previous import.");
+        return;
+      }
       change({ history: matched, summary });
       note("");
     } catch (error) {
-      note(error.message);
-      change({ history: [], summary: "" });
+      note(
+        error.message +
+          (profile.history.length ? " Kept your previous import." : ""),
+      );
     } finally {
       if (file.current) file.current.value = "";
       onBusy(false);
@@ -195,7 +201,12 @@ function Import({ profile, change, onBusy }) {
           <span role="status">
             {profile.summary || profile.history.length + " matched"}
           </span>
-          <button onClick={() => change({ history: [], summary: "" })}>
+          <button
+            onClick={() => {
+              change({ history: [], summary: "" });
+              note("");
+            }}
+          >
             Clear import
           </button>
         </div>
@@ -204,7 +215,13 @@ function Import({ profile, change, onBusy }) {
   );
 }
 
-export function Period({ eras, value, change }) {
+export function Period({ eras, englishEras, value, change }) {
+  const supportsCountry = (id) => !englishEras || englishEras.includes(id);
+  const canFilter = eras.some(
+    (e) =>
+      (!value.eras.length || value.eras.includes(e.id)) &&
+      supportsCountry(e.id),
+  );
   return (
     <section className="panel">
       <div className="section-title">
@@ -221,6 +238,11 @@ export function Period({ eras, value, change }) {
         {eras.map((e) => (
           <button
             key={e.id}
+            disabled={
+              value.english_only &&
+              !supportsCountry(e.id) &&
+              !value.eras.includes(e.id)
+            }
             aria-pressed={value.eras.includes(e.id)}
             onClick={() => change({ eras: toggle(value.eras, e.id) })}
           >
@@ -231,16 +253,23 @@ export function Period({ eras, value, change }) {
       <label className="country">
         <input
           type="checkbox"
+          disabled={!canFilter && !value.english_only}
           checked={value.english_only}
           onChange={(e) => change({ english_only: e.target.checked })}
         />
         English-speaking countries only
       </label>
-      {value.english_only && (
-        <p className="hint">
-          Movies without country data are excluded, including some newer titles.
+      {!canFilter ? (
+        <p className="hint" role="status">
+          No film in this period has a matching country on file. Choose another
+          period to use this filter.
         </p>
-      )}
+      ) : value.english_only ? (
+        <p className="hint">
+          Movies with unknown country are excluded. Unavailable periods have no
+          films with a matching country on file.
+        </p>
+      ) : null}
     </section>
   );
 }

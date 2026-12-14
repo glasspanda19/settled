@@ -58,6 +58,7 @@ function Quick({ catalog, onSaved }) {
       <fieldset className="stack" disabled={busy || reading}>
         <Period
           eras={catalog.eras}
+          englishEras={catalog.english_eras}
           value={members[0]}
           change={(v) => change(0, v)}
         />

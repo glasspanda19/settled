@@ -96,8 +96,14 @@ export default function Room({ code, catalog, onSaved }) {
     pending = useRef(false);
   function accept(next) {
     if (next.unchanged || current.current?.version > next.version) return;
-    if (!current.current?.joined && next.joined) draft(next.survey || fresh());
+    // A second tab in the same browser can submit on this viewer's behalf.
+    // Reflect the accepted survey while ready, and preserve local edits otherwise.
     if (!next.joined) draft(null);
+    else if (
+      !current.current?.joined ||
+      next.members.some((m) => m.id === next.me && m.ready)
+    )
+      draft(next.survey || fresh());
     if (current.current?.joined && current.current.phase !== next.phase)
       window.scrollTo(0, 0);
     current.current = next;
@@ -154,7 +160,6 @@ export default function Room({ code, catalog, onSaved }) {
       }
       accept(next);
       offline("");
-      if (action === "submit") draft(next.survey);
       if (
         ["generate", "reopen", "lock", "join", "edit", "submit"].includes(
           action,
@@ -277,7 +282,12 @@ export default function Room({ code, catalog, onSaved }) {
           )}
           <fieldset disabled={busy || reading || me.ready} className="stack">
             {room.isHost && (
-              <Period eras={catalog.eras} value={profile} change={change} />
+              <Period
+                eras={catalog.eras}
+                englishEras={catalog.english_eras}
+                value={profile}
+                change={change}
+              />
             )}
             <Taste
               genres={catalog.genres}
