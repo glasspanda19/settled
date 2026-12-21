@@ -16,7 +16,9 @@ PRIOR_COUNT = 5
 GLOBAL_PRIOR = 3.581845
 
 
-def smooth_mean(rating_sum: float, rating_count: int, prior: float = GLOBAL_PRIOR) -> float:
+def smooth_mean(
+    rating_sum: float, rating_count: int, prior: float = GLOBAL_PRIOR
+) -> float:
     return (rating_sum + PRIOR_COUNT * prior) / (rating_count + PRIOR_COUNT)
 
 
@@ -30,7 +32,7 @@ def mean_of_smooths(counts, sums, prior: float = GLOBAL_PRIOR) -> float:
     return total / len(counts)
 
 
-def predict_rating(
+def raw_rating(
     user_mean: float,
     movie_mean: float,
     user_all_genres: float,
@@ -40,7 +42,7 @@ def predict_rating(
     user_tags: float,
     log_movie_count: float,
 ) -> float:
-    raw = (
+    return (
         INTERCEPT
         + COEF_USER * user_mean
         + COEF_MOVIE * movie_mean
@@ -51,4 +53,7 @@ def predict_rating(
         + COEF_TAGS * user_tags
         + COEF_LOG_MOVIE_COUNT * log_movie_count
     )
-    return max(1.0, min(5.0, raw))
+
+
+def predict_rating(*args, **kwargs) -> float:
+    return max(1.0, min(5.0, raw_rating(*args, **kwargs)))

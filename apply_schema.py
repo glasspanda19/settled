@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Create Postgres tables from schema.sql and print row counts."""
 
+import os
 from pathlib import Path
 
 import psycopg2
@@ -19,6 +20,8 @@ TABLES = (
 
 
 def load_database_url() -> str:
+    if os.environ.get("DATABASE_URL"):
+        return os.environ["DATABASE_URL"]
     env_path = ROOT / ".env"
     for line in env_path.read_text().splitlines():
         line = line.strip()
@@ -60,7 +63,9 @@ def strip_line_comments(sql_text: str) -> str:
                     continue
                 in_string = False
                 out.append(ch)
-            elif not in_string and ch == "-" and i + 1 < len(line) and line[i + 1] == "-":
+            elif (
+                not in_string and ch == "-" and i + 1 < len(line) and line[i + 1] == "-"
+            ):
                 break
             else:
                 out.append(ch)
@@ -70,7 +75,11 @@ def strip_line_comments(sql_text: str) -> str:
 
 
 def split_statements(sql_text: str) -> list[str]:
-    return [part.strip() for part in strip_line_comments(sql_text).split(";") if part.strip()]
+    return [
+        part.strip()
+        for part in strip_line_comments(sql_text).split(";")
+        if part.strip()
+    ]
 
 
 def main() -> None:
@@ -84,14 +93,13 @@ def main() -> None:
         with conn.cursor() as cur:
             for stmt in statements:
                 cur.execute(stmt)
+            cur.execute((ROOT / "upgrade.sql").read_text())
             print("Tables created.\n")
             print(f"{'table':<16} {'rows':>8}")
             print("-" * 26)
             for table in TABLES:
                 cur.execute(
-                    sql.SQL("SELECT COUNT(*) FROM {}").format(
-                        sql.Identifier(table)
-                    )
+                    sql.SQL("SELECT COUNT(*) FROM {}").format(sql.Identifier(table))
                 )
                 (count,) = cur.fetchone()
                 print(f"{table:<16} {count:>8}")
