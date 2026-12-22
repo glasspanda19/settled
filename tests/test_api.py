@@ -77,12 +77,21 @@ def suggest(client, **data):
     ],
 )
 def test_eligibility(client, data, expected):
-    result = suggest(client, **data)
-    assert len(result) == len(expected)
-    assert {m["movie_id"] for m in result} == expected
+    response = client.post("/api/suggestions", json=data)
+    assert response.status_code == 200, response.json
+    result = response.json["suggestions"]
+    ids = [m["movie_id"] for m in result]
+    assert len(result) == 10
+    assert response.json["eligible"] == len(expected)
+    assert set(ids[: len(expected)]) == expected
+    if expected:
+        assert all(not m["relaxed"] for m in result[: len(expected)])
+        assert all(m["relaxed"] for m in result[len(expected) :])
+    else:
+        assert all(m["relaxed"] for m in result)
 
 
-def test_empty_results_explain_seen_without_relaxing_filters(client):
+def test_shortlist_fills_after_seen_matches(client):
     result = client.post(
         "/api/suggestions",
         json={
@@ -91,8 +100,11 @@ def test_empty_results_explain_seen_without_relaxing_filters(client):
             "history": [{"movie_id": 3535, "rating": 4}],
         },
     ).json
-    assert not result["suggestions"] and result["eligible"] == 0
-    assert "already rated" in result["empty_reason"]
+    ids = [m["movie_id"] for m in result["suggestions"]]
+    assert result["eligible"] == 0
+    assert len(ids) == 10
+    assert ids[-1] == 3535
+    assert result["suggestions"][-1]["relaxed"]
 
 
 @pytest.mark.parametrize(
@@ -151,7 +163,9 @@ def test_favorite_slot_respects_hard_requirements(client, db):
     try:
         people = [dict(name="Someone Special", kind="actor")]
         assert 90001 not in {m["movie_id"] for m in suggest(client)}
-        assert suggest(client, people=people)[-1]["movie_id"] == 90001
+        picked = suggest(client, people=people)
+        assert picked[0]["movie_id"] == 90001
+        assert not picked[0]["relaxed"]
         assert 90001 not in {
             m["movie_id"]
             for m in suggest(client, people=people, veto_genres=["Comedy"])
@@ -218,13 +232,15 @@ def test_imdb_import_checks_year_id_and_fallback(client):
         {"movie_id": 1205, "rating": 4},
     ]
     assert preview["report"] == {"matched": 2, "unmatched": 3, "duplicates": 1}
-    assert not suggest(
+    rated = suggest(
         client,
         year_min=1990,
         year_max=1999,
         top_genres=["Comedy"],
         history=[dict(movie, title="银河追缉令")],
     )
+    assert len(rated) == 10
+    assert rated[-1]["movie_id"] == 3175
 
 
 def test_ambiguous_imdb_id_does_not_pick_a_title():
@@ -273,7 +289,8 @@ def test_saved_rating_uses_same_browser_and_forget(client, db):
             "rating": None
         }
     assert client.get("/api/genres").json["returning"]
-    assert 3175 not in {m["movie_id"] for m in suggest(client)}
+    mine = suggest(client)
+    assert mine[-1]["movie_id"] == 3175
     assert 3175 in {m["movie_id"] for m in suggest(app.test_client())}
     with db, db.cursor() as cur:
         cur.execute(
@@ -370,16 +387,16 @@ def test_room_conflict_and_recovery(client):
         json={"action": "submit", "round": 1, "survey": {"veto_genres": ["Comedy"]}},
     )
     conflict = client.post(url, json={"action": "generate", "round": 1}).json
-    assert conflict["phase"] == "survey" and conflict["eligible"] == 0
-    assert (
-        "vetoed" in conflict["empty_reason"] and "Alex" not in conflict["empty_reason"]
+    assert conflict["phase"] == "vote" and conflict["eligible"] == 0
+    assert len(conflict["suggestions"]) == 10
+    assert all(m["relaxed"] for m in conflict["suggestions"])
+    opened = client.post(url, json={"action": "reopen", "round": 2}).json
+    assert opened["phase"] == "survey" and not opened["suggestions"]
+    client.post(
+        url, json={"action": "submit", "round": 3, "survey": {"top_genres": ["Comedy"]}}
     )
-    assert guest.get(url).json["empty_reason"] == conflict["empty_reason"]
-    assert "empty_reason" not in app.test_client().get(url).json
-    guest.post(url, json={"action": "edit", "round": 2})
-    assert "empty_reason" not in client.get(url).json
-    guest.post(url, json={"action": "submit", "round": 2, "survey": {}})
-    result = client.post(url, json={"action": "generate", "round": 2}).json
+    guest.post(url, json={"action": "submit", "round": 3, "survey": {}})
+    result = client.post(url, json={"action": "generate", "round": 3}).json
     assert result["phase"] == "vote" and "empty_reason" not in result
 
 
@@ -555,6 +572,43 @@ def test_room_capacity_and_simultaneous_ballots(client):
             assert client.get(url).json["totals"][str(movie)] == expected
         assert all(c.get(url).json["votes"][str(movie)] == 0 for c in clients)
     run(0, "close", round=room["round"])
+
+
+def test_load_more_appends_ranked_films(client, db):
+    with db, db.cursor() as cur:
+        for movie_id in range(91001, 91006):
+            cur.execute(
+                """INSERT INTO movies(movie_id,title,year,genre)
+                   VALUES(%s,%s,2001,'Drama')""",
+                (movie_id, f"Extra {movie_id}"),
+            )
+    try:
+        first = client.post("/api/suggestions", json={}).json
+        assert len(first["suggestions"]) == 10 and first["more"]
+        wider = client.post("/api/suggestions", json={"limit": 20}).json
+        assert len(wider["suggestions"]) == 15 and not wider["more"]
+        assert [m["movie_id"] for m in wider["suggestions"][:10]] == [
+            m["movie_id"] for m in first["suggestions"]
+        ]
+
+        host = client
+        url = "/api/rooms/" + host.post("/api/rooms", json={"name": "Host"}).json["code"]
+        host.post(url, json={"action": "submit", "round": 1, "survey": {}})
+        room = host.post(url, json={"action": "generate", "round": 1}).json
+        assert len(room["suggestions"]) == 10 and room["more"]
+        movie = room["suggestions"][0]["movie_id"]
+        host.post(
+            url, json={"action": "vote", "round": 2, "movie_id": movie, "vote": 1}
+        )
+        expanded = host.post(url, json={"action": "more", "round": 2}).json
+        assert len(expanded["suggestions"]) == 15 and not expanded["more"]
+        assert expanded["votes"][str(movie)] == 1
+        assert (
+            host.post(url, json={"action": "more", "round": 2}).status_code == 400
+        )
+    finally:
+        with db, db.cursor() as cur:
+            cur.execute("DELETE FROM movies WHERE movie_id BETWEEN 91001 AND 91005")
 
 
 def test_database_error_and_recovery(client, monkeypatch):

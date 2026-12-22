@@ -131,9 +131,18 @@ export default function Shortlist({ result, room, send, back, busy, onSaved }) {
         <div>
           <h2>Tonight’s shortlist</h2>
           <p className="hint">
-            Showing {cards.length} of {result.eligible} eligible films. Votes
-            decide the order. Group fit breaks ties.
+            {`Showing ${cards.length} ${
+              cards.length === 1 ? "film" : "films"
+            }${
+              result.eligible ? ` · ${result.eligible} matched every filter` : ""
+            }. Votes decide the order. Group fit breaks ties.`}
           </p>
+          {cards.some((m) => m.relaxed) && (
+            <p className="hint">
+              Some titles fall outside the original filters so the list can stay
+              full.
+            </p>
+          )}
         </div>
         {canEdit && (
           <button disabled={busy} onClick={back}>
@@ -253,6 +262,13 @@ export default function Shortlist({ result, room, send, back, busy, onSaved }) {
           );
         })}
       </ol>
+      {result.more && !locked && (
+        <div className="line load-more">
+          <button disabled={busy} onClick={() => (room ? send("more") : null)}>
+            Load more results
+          </button>
+        </div>
+      )}
     </div>
   );
 }

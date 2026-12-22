@@ -65,7 +65,7 @@ export function NameForm({ host, submit, busy }) {
       <h2>{host ? "Join " + host + "’s room" : "Host a movie night"}</h2>
       <p className="hint">
         {host
-          ? "The group sees your name, predicted stars and match reasons. Your imported ratings stay out of the shared view."
+          ? "The group sees your name, predicted stars and match reasons. Your liked films stay out of the shared view."
           : "Get a link and QR code so everyone can answer and vote on their own device."}
       </p>
       <label>
@@ -90,8 +90,7 @@ export default function Room({ code, catalog, onSaved }) {
     [error, report] = useState(""),
     [sync, offline] = useState(""),
     [profile, draft] = useState(null),
-    [busy, setBusy] = useState(false),
-    [reading, importing] = useState(false);
+    [busy, setBusy] = useState(false);
   const current = useRef(null),
     pending = useRef(false);
   function accept(next) {
@@ -169,7 +168,7 @@ export default function Room({ code, catalog, onSaved }) {
       accept(next);
       offline("");
       if (
-        ["generate", "reopen", "lock", "join", "edit", "submit"].includes(
+        ["generate", "reopen", "lock", "join", "edit", "submit", "more"].includes(
           action,
         )
       )
@@ -251,7 +250,7 @@ export default function Room({ code, catalog, onSaved }) {
           {room.count === 1 ? "viewer" : "viewers"}
         </span>
         <button
-          disabled={busy || reading}
+          disabled={busy}
           onClick={() => {
             if (
               window.confirm(
@@ -307,7 +306,7 @@ export default function Room({ code, catalog, onSaved }) {
               </p>
             )}
           </section>
-          <fieldset disabled={busy || reading || me.ready} className="stack">
+          <fieldset disabled={busy || me.ready} className="stack">
             <LikedFilms
               profile={profile || fresh()}
               change={change}
@@ -322,21 +321,19 @@ export default function Room({ code, catalog, onSaved }) {
               />
             )}
             <Taste
-              inRoom
               genres={catalog.genres}
               profile={profile}
               change={change}
-              onBusy={importing}
             />
           </fieldset>
           <div className="dock">
             {!me.ready ? (
               <button
                 className="primary"
-                disabled={busy || reading}
+                disabled={busy}
                 onClick={() => send("submit", { survey: profile })}
               >
-                {reading ? "Matching…" : "Submit survey"}
+                Submit survey
               </button>
             ) : (
               <>
@@ -351,7 +348,7 @@ export default function Room({ code, catalog, onSaved }) {
             {room.isHost && (
               <button
                 className="primary"
-                disabled={busy || reading || !ready}
+                disabled={busy || !ready}
                 onClick={() => send("generate")}
               >
                 {!ready ? "Waiting for answers" : "Find movies"}

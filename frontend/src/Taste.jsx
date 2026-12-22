@@ -1,11 +1,11 @@
 import { useEffect, useState, useRef } from "react";
 import { api } from "./api";
-import { parseRatings } from "./ratings";
 export function fresh() {
   return {
     top_genres: [],
     veto_genres: [],
     people: [],
+    tags: [],
     history: [],
     anchors: [],
     liked: [],
@@ -147,79 +147,130 @@ function People({ values, set }) {
   );
 }
 
-function Import({ profile, change, onBusy, inRoom }) {
-  const [message, note] = useState(""),
-    file = useRef(null);
-  async function load(event) {
-    const selected = event.target.files?.[0];
-    if (!selected) return;
-    onBusy(true);
-    note("Matching titles…");
-    try {
-      if (selected.size > 8 * 1024 * 1024)
-        throw new Error("Choose a CSV under 8 MB.");
-      const { history, invalid, source } = parseRatings(await selected.text());
-      const { history: matched, report } = await api("import", { history });
-      if (inRoom && matched.length > 2000)
-        throw new Error(
-          matched.length.toLocaleString() +
-            " titles matched. Choose a smaller file with up to 2,000 matches for a room.",
+function Tags({ values, set }) {
+  const [query, search] = useState(""),
+    [list, results] = useState([]),
+    [msg, note] = useState(""),
+    [active, focus] = useState(0);
+  const [retry, again] = useState(0);
+  const menu = useRef(null);
+  useEffect(() => {
+    if (!list.length) return;
+    menu.current.scrollIntoView({ block: "nearest" });
+    menu.current.children[active]?.scrollIntoView({ block: "nearest" });
+  }, [list, active]);
+  useEffect(() => {
+    const controller = new AbortController();
+    const name = query.trim();
+    results([]);
+    focus(0);
+    note("");
+    if (name.length < 2) return;
+    const timer = setTimeout(async () => {
+      note("Searching…");
+      try {
+        const { tags } = await api(
+          "tags?q=" + encodeURIComponent(name),
+          undefined,
+          controller.signal,
         );
-      const summary =
-        source +
-        " · " +
-        report.matched +
-        " matched · " +
-        report.unmatched +
-        " unmatched · " +
-        report.duplicates +
-        " duplicates · " +
-        invalid +
-        " invalid";
-      if (!matched.length && profile.history.length) {
-        note(summary + ". Kept your previous import.");
-        return;
+        if (!controller.signal.aborted) {
+          results(tags);
+          note(tags.length ? "" : "No matches in the available tags.");
+        }
+      } catch {
+        if (!controller.signal.aborted) note("Search failed.");
       }
-      change({ history: matched, summary });
-      note("");
-    } catch (error) {
-      note(
-        error.message +
-          (profile.history.length ? " Kept your previous import." : ""),
-      );
-    } finally {
-      if (file.current) file.current.value = "";
-      onBusy(false);
+    }, 220);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [query, retry]);
+  const select = (tag) => {
+    if (values.length >= 20) {
+      note("Choose up to 20 tags.");
+      return;
     }
-  }
+    if (!values.includes(tag)) set([...values, tag]);
+    search("");
+  };
   return (
-    <div className="import">
+    <div
+      className="search"
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) search("");
+      }}
+    >
       <label>
-        Import Letterboxd or IMDb ratings
-        <input ref={file} type="file" accept=".csv,text/csv" onChange={load} />
+        Tags
+        <input
+          placeholder="Search a tag"
+          value={query}
+          autoComplete="off"
+          role="combobox"
+          aria-expanded={!!list.length}
+          aria-controls="suggested-tags"
+          aria-autocomplete="list"
+          aria-activedescendant={list.length ? "tag-" + active : undefined}
+          onChange={(e) => search(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") search("");
+            if (e.key === "Enter") {
+              e.preventDefault();
+              if (list[active]) select(list[active]);
+            }
+            if (list.length && ["ArrowUp", "ArrowDown"].includes(e.key)) {
+              e.preventDefault();
+              focus(
+                (active + list.length + (e.key === "ArrowDown" ? 1 : -1)) %
+                  list.length,
+              );
+            }
+          }}
+        />
       </label>
-      <p className="hint">
-        We check the year and match by IMDb ID when available, otherwise by
-        title. IMDb’s “Your Rating” is divided by two. Your answers below take
-        priority.
-        {inRoom && " Rooms allow up to 2,000 matched films per person."}
-      </p>
-      {message && <p role="status">{message}</p>}
-      {(profile.summary || profile.history.length > 0) && (
-        <div className="line">
-          <span role="status">
-            {profile.summary || profile.history.length + " matched"}
-          </span>
+      <div
+        ref={menu}
+        id="suggested-tags"
+        role="listbox"
+        aria-label="Tags"
+        hidden={!list.length}
+        className="menu"
+      >
+        {list.map((tag, i) => (
           <button
-            onClick={() => {
-              change({ history: [], summary: "" });
-              note("");
-            }}
+            key={tag}
+            type="button"
+            role="option"
+            id={"tag-" + i}
+            aria-selected={i === active}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => select(tag)}
           >
-            Clear import
+            {tag}
           </button>
-        </div>
+        ))}
+      </div>
+      {msg && (
+        <p role="status">
+          {msg}{" "}
+          {msg === "Search failed." && (
+            <button onClick={() => again((n) => n + 1)}>Retry</button>
+          )}
+        </p>
       )}
+      <div className="line">
+        {values.map((tag) => (
+          <button
+            type="button"
+            key={tag}
+            onClick={() => set(values.filter((item) => item !== tag))}
+          >
+            {tag} ×
+          </button>
+        ))}
+      </div>
     </div>
   );
 }
@@ -243,6 +294,25 @@ function samePeople(left, right) {
       (person, i) => person.name === b[i]?.name && person.kind === b[i]?.kind,
     )
   );
+}
+
+function sharedNames(films, key) {
+  if (films.length < 2) return [];
+  const counts = new Map();
+  for (const film of films) {
+    const seen = new Set();
+    for (const raw of film[key] || []) {
+      const name = String(raw || "").trim();
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      const current = counts.get(name) || { count: 0, order: counts.size };
+      counts.set(name, { count: current.count + 1, order: current.order });
+    }
+  }
+  return [...counts.entries()]
+    .filter(([, info]) => info.count >= 2)
+    .sort((a, b) => b[1].count - a[1].count || a[1].order - b[1].order)
+    .map(([name]) => name);
 }
 
 function suggestionsFrom(films, eras) {
@@ -272,6 +342,12 @@ function suggestionsFrom(films, eras) {
     name,
     kind: "director",
   }));
+  for (const name of sharedNames(films, "actors")) {
+    if (people.length >= 20) break;
+    if (!people.some((person) => person.name === name && person.kind === "actor"))
+      people.push({ name, kind: "actor" });
+  }
+  const tags = sharedNames(films, "tags").slice(0, 20);
   let year_min = null;
   let year_max = null;
   let eraIds = [];
@@ -285,7 +361,7 @@ function suggestionsFrom(films, eras) {
     year_max = any ? null : eras[end].end;
     eraIds = any ? [] : eras.slice(start, end + 1).map((era) => era.id);
   }
-  return { top_genres, people, year_min, year_max, eras: eraIds };
+  return { top_genres, people, tags, year_min, year_max, eras: eraIds };
 }
 
 function applyLiked(profile, liked, eras, host) {
@@ -308,6 +384,8 @@ function applyLiked(profile, liked, eras, host) {
   }
   if (!profile.people?.length || samePeople(profile.people, previous.people))
     values.people = next.people;
+  if (!profile.tags?.length || sameList(profile.tags, previous.tags))
+    values.tags = next.tags;
   if (
     host &&
     ((profile.year_min == null && profile.year_max == null) ||
@@ -379,8 +457,8 @@ export function LikedFilms({ profile, change, eras, host }) {
       </div>
       <p className="hint">
         {host
-          ? "Search films you already like. We’ll fill genres, the release period, and directors from them. You can edit those answers below."
-          : "Search films you already like. We’ll fill genres and directors from them. You can edit those answers below."}
+          ? "Search films you already like. We’ll fill genres, the release period, and directors from them. Two or more films also fill shared actors and tags. You can edit those answers below."
+          : "Search films you already like. We’ll fill genres and directors from them. Two or more films also fill shared actors and tags. You can edit those answers below."}
       </p>
       <div
         className="search"
@@ -447,6 +525,20 @@ export function LikedFilms({ profile, change, eras, host }) {
             )}
           </p>
         )}
+        {sharedNames(liked, "actors").length ||
+        sharedNames(liked, "tags").length ? (
+          <p className="hint">
+            {`Shared from these films${
+              sharedNames(liked, "actors").length
+                ? " · actors " + sharedNames(liked, "actors").join(", ")
+                : ""
+            }${
+              sharedNames(liked, "tags").length
+                ? " · tags " + sharedNames(liked, "tags").join(", ")
+                : ""
+            }.`}
+          </p>
+        ) : null}
         <div className="line">
           {liked.map((film) => (
             <button
@@ -573,7 +665,7 @@ export function Period({ eras, value, change }) {
   );
 }
 
-export default function Taste({ profile, change, genres, onBusy, inRoom }) {
+export default function Taste({ profile, change, genres }) {
   const { veto_genres: veto, top_genres: want } = profile;
   const [kind, setKind] = useState("top_genres");
   const picking = kind === "top_genres",
@@ -627,17 +719,16 @@ export default function Taste({ profile, change, genres, onBusy, inRoom }) {
       )}
       <details>
         <summary>
-          People &amp; rating history <small>Optional</small>
+          People &amp; tags <small>Optional</small>
         </summary>
         <p className="hint">
-          Only films with these actors or directors stay on the list.
+          Only films with these actors or directors stay on the list. Tags
+          steer ranking without hiding other films.
         </p>
         <People values={profile.people} set={(people) => change({ people })} />
-        <Import
-          profile={profile}
-          change={change}
-          onBusy={onBusy}
-          inRoom={inRoom}
+        <Tags
+          values={profile.tags || []}
+          set={(tags) => change({ tags })}
         />
       </details>
     </section>

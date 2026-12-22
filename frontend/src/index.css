@@ -465,6 +465,10 @@ input:not([type="checkbox"]):not([type="range"]) {
   font-size: 0.91rem;
   margin-top: 10px;
 }
+.load-more {
+  justify-content: center;
+  margin-top: 8px;
+}
 @media (max-width: 620px) {
   :root {
     font-size: 16px;

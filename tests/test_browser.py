@@ -56,28 +56,7 @@ def walkthrough(base, screens=None):
             guest.set_viewport_size({"width": width, "height": 844})
             assert guest.evaluate("document.documentElement.scrollWidth") == width
         guest.set_viewport_size({"width": 390, "height": 844})
-        host.get_by_text("People & rating history", exact=False).click()
-        host.locator("input[type=file]").set_input_files(
-            {
-                "name": "ratings.csv",
-                "mimeType": "text/csv",
-                "buffer": (
-                    "Const,Title,Year,Your Rating\n"
-                    "tt0177789,银河追缉令,1999,6\n"
-                    ",Galaxy Quest,1999,7\n"
-                    "tt9999999,Galaxy Quest,1999,6"
-                ).encode(),
-            }
-        )
-        host.get_by_text(
-            "1 matched · 1 unmatched · 1 duplicates", exact=False
-        ).wait_for()
-        host.locator("input[type=file]").set_input_files(
-            {"name": "invalid.csv", "mimeType": "text/csv", "buffer": b"Bad file"}
-        )
-        host.get_by_text("Kept your previous import.", exact=False).wait_for()
-        expect(host.get_by_text("1 matched · 1 unmatched", exact=False)).to_be_visible()
-        click(host, "Clear import")
+        host.get_by_text("People & tags", exact=False).click()
         click(host, "Comedy")
         click(host, "Submit survey")
         # Same profile, two tabs. Once one submits, the other must show those answers.
@@ -110,7 +89,7 @@ def walkthrough(base, screens=None):
             guest.locator(".card h3").all_inner_texts()
             == host.locator(".card h3").all_inner_texts()
         )
-        assert guest.locator(".card").count() >= 2
+        assert guest.locator(".card").count() == 10
         late = page(320, 720)
         late.goto(link)
         late.get_by_text("Voting is underway.", exact=False).wait_for()
@@ -169,7 +148,7 @@ def walkthrough(base, screens=None):
         late.get_by_label("Your name").fill("Lou")
         click(late, "Join room")
         late.get_by_text("What would you watch?").wait_for()
-        late.get_by_text("People & rating history", exact=False).click()
+        late.get_by_text("People & tags", exact=False).click()
         search = late.get_by_placeholder("Search a name")
         search.fill("Alex")
         last = late.get_by_role("option").last

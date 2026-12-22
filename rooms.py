@@ -77,6 +77,13 @@ def validate_survey(raw):
         raise Problem("The start year must be on or before the end year.")
     if set(clean["veto_genres"]) & set(clean["top_genres"]):
         raise Problem("A genre cannot be both required and vetoed.")
+    clean["tags"] = []
+    for tag in items("tags", 20):
+        if not isinstance(tag, str) or not tag.strip() or len(tag) > 80:
+            raise Problem("Check the selected tags.")
+        name = tag.strip()
+        if name not in clean["tags"]:
+            clean["tags"].append(name)
     clean["people"] = []
     for p in items("people", 20):
         if (
@@ -119,6 +126,17 @@ def validate_survey(raw):
             ][:8]
         if isinstance(film.get("director"), str) and film["director"].strip():
             entry["director"] = film["director"].strip()[:160]
+        for key, limit, width in (("actors", 12, 160), ("tags", 12, 80)):
+            if isinstance(film.get(key), list):
+                names = []
+                for value in film[key]:
+                    if isinstance(value, str) and value.strip():
+                        name = value.strip()[:width]
+                        if name not in names:
+                            names.append(name)
+                    if len(names) >= limit:
+                        break
+                entry[key] = names
         clean["liked"].append(entry)
     clean["history"] = []
     for h in items("history", 20000):
@@ -189,6 +207,7 @@ def public(code, state):
             ],
             suggestions=state["suggestions"],
             eligible=state.get("eligible"),
+            more=bool(state.get("more")),
             locked=state["locked"],
             totals=state.get("final_totals") or totals(state),
             finalized="final_totals" in state,
@@ -204,7 +223,7 @@ def public(code, state):
 
 def reopen(state):
     state.pop("final_totals", None)
-    state.update(phase="survey", suggestions=[], locked=None, eligible=None)
+    state.update(phase="survey", suggestions=[], locked=None, eligible=None, more=False)
     state["round"] += 1
     for person in state["members"]:
         person["votes"] = {}
@@ -284,6 +303,21 @@ def act(cur, state, data, recommend, guest_id):
         state["round"] += 1
         if result["suggestions"]:
             state["phase"] = "vote"
+    elif action == "more" and phase == "vote":
+        current = len(state["suggestions"])
+        work = [
+            dict(name=p["name"], survey=p["survey"], uid=guest_id(cur, p["viewer"]))
+            for p in people
+        ]
+        result = recommend(cur, work, people[0]["survey"], limit=current + 10)
+        if len(result["suggestions"]) <= current:
+            raise Problem("No more films to show.")
+        kept = {str(m["movie_id"]) for m in result["suggestions"]}
+        for person in people:
+            person["votes"] = {
+                mid: vote for mid, vote in person["votes"].items() if mid in kept
+            }
+        state.update(result)
     elif action == "vote" and phase == "vote":
         movie = str(data.get("movie_id"))
         vote = data.get("vote")

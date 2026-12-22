@@ -42,6 +42,9 @@ ORDER BY movie_id
 LIMIT 3
 """
 
+SHORTLIST_PAGE = 10
+SHORTLIST_MAX = 100
+
 # Movie statistics are independent of the viewer. Aggregate once per shortlist.
 MOVIE_STATS_SQL = """
 SELECT m.movie_id,
@@ -141,6 +144,7 @@ def survey_has_taste(survey) -> bool:
     return bool(
         survey["top_genres"]
         or named_people(survey)
+        or survey.get("tags")
         or survey["seen_ids"]
         or survey.get("saved_count")
     )
@@ -404,6 +408,7 @@ def read_survey(payload: dict) -> dict:
         "people": payload.get("people")
         if isinstance(payload.get("people"), list)
         else [],
+        "tags": text_list(payload.get("tags"), 20),
         "seen_ids": set(),
         "saved_count": 0,
         "seeds": empty_seeds(),
@@ -518,6 +523,10 @@ def apply_taste(
         elif kind == "actor":
             for _ in range(FAVORITE_WEIGHT):
                 add_seed(seeds["actors"], name, 5.0)
+
+    for tag in survey.get("tags") or []:
+        for _ in range(FAVORITE_WEIGHT):
+            add_seed(seeds["tags"], tag, 5.0)
 
     survey["affinities"] = {
         category: {
@@ -688,11 +697,15 @@ def guest_id(cur, viewer):
 
 def eligible_genres(genres, surveys):
     # OR within one person's selections, AND across people. No implicit fallback.
-    return all(
-        not genres & s["veto_genres"]
-        and (not s["top_genres"] or genres & s["top_genres"])
-        for s in surveys
-    )
+    return wanted_genres(genres, surveys) and not vetoed_genres(genres, surveys)
+
+
+def wanted_genres(genres, surveys):
+    return all(not s["top_genres"] or genres & s["top_genres"] for s in surveys)
+
+
+def vetoed_genres(genres, surveys):
+    return any(genres & s["veto_genres"] for s in surveys)
 
 
 def film_matches_people(film, people):
@@ -758,7 +771,92 @@ def empty_reason(by_id, genre_map, surveys, settings, seen):
     return "Widen the period or change a genre choice."
 
 
-def recommend(cur, people, settings):
+def display_tier(mid, by_id, genre_map, surveys, settings, seen):
+    """Lower tiers stay closer to the survey. Later tiers fill a short list."""
+    film = by_id[mid]
+    genres = genre_map.get(mid, set())
+    unseen = mid not in seen
+    allowed = not vetoed_genres(genres, surveys)
+    era_ok = year_allowed(film["year"], settings)
+    people_ok = eligible_people(film, surveys)
+    want_ok = wanted_genres(genres, surveys)
+    if unseen and allowed and era_ok and people_ok and want_ok:
+        return 0
+    if unseen and allowed and people_ok and want_ok:
+        return 1
+    if unseen and allowed and want_ok:
+        return 2
+    if unseen and allowed:
+        return 3
+    if unseen:
+        return 4
+    return 5
+
+
+def rank_movies(cur, ids, people, surveys, by_id, genre_map, primary, limit, relaxed):
+    if not ids or limit <= 0:
+        return []
+    cur.execute(MOVIE_STATS_SQL, (list(ids),))
+    ranked = []
+    for mid, count, total in cur:
+        stats = smooth_mean(float(total), count), math.log1p(count)
+        film = by_id[mid]
+        names = sorted(genre_map.get(mid, set()))
+
+        reasons = []
+        raw = []
+        for person, s in zip(people, surveys, strict=True):
+            raw.append(predicted_stars(film, names, stats, s))
+            picked = sorted(s["top_genres"].intersection(names))
+            if picked:
+                reasons.append(person["name"] + " · " + ", ".join(picked))
+            for p in named_people(s):
+                if (p["kind"] == "director" and p["name"] == film["director"]) or (
+                    p["kind"] == "actor" and p["name"] in film["actors"]
+                ):
+                    reasons.insert(0, f"{person['name']} picked {p['name']}")
+        stars = [min(5.0, max(1.0, x)) for x in raw]
+        avg, lowest, fit, penalty = group_score(stars)
+        if penalty:
+            reasons.insert(0, "Group adjustment for a prediction below 3")
+        if relaxed:
+            reasons.insert(0, "Outside the original filters")
+        members = [
+            dict(name=p["name"], stars=round(x, 1))
+            for p, x in zip(people, stars, strict=True)
+        ]
+        item = (
+            fit,
+            sum(raw) / len(raw),
+            count,
+            -mid,
+            dict(
+                movie_id=mid,
+                title=film["title"],
+                year=film["year"],
+                genre=primary.get(mid),
+                genres=names,
+                score=round(fit * 20, 1),
+                group_stars=round(fit, 1),
+                group_average=round(avg, 2),
+                lowest=round(lowest, 2),
+                members=members,
+                relaxed=relaxed,
+                explanation=" • ".join([f"{fit:.1f}★ group fit", *reasons[:3]]),
+            ),
+        )
+        if len(ranked) < limit:
+            heapq.heappush(ranked, item)
+        else:
+            heapq.heappushpop(ranked, item)
+    ranked.sort(reverse=True)
+    return [item[4] for item in ranked]
+
+
+def recommend(cur, people, settings, limit=SHORTLIST_PAGE):
+    if type(limit) is not int:
+        limit = SHORTLIST_PAGE
+    limit = max(1, min(limit, SHORTLIST_MAX))
     surveys = [read_survey(p["survey"]) for p in people]
     needs_titles = any(
         "title" in item for survey in surveys for item in survey["history"]
@@ -786,74 +884,42 @@ def recommend(cur, people, settings):
         apply_taste(survey, genre_map, catalog, histories.get(person.get("uid")))
 
     seen = set().union(*(s["seen_ids"] for s in surveys))
-
-    def matches(mid):
-        film = by_id[mid]
-        return (
-            eligible_genres(genre_map.get(mid, set()), surveys)
-            and year_allowed(film["year"], settings)
-            and eligible_people(film, surveys)
+    tiers = {tier: [] for tier in range(6)}
+    for mid in by_id:
+        tiers[display_tier(mid, by_id, genre_map, surveys, settings, seen)].append(mid)
+    eligible = len(tiers[0])
+    suggestions = []
+    for tier in range(6):
+        if len(suggestions) >= limit:
+            break
+        pool = tiers[tier]
+        if not pool:
+            continue
+        suggestions.extend(
+            rank_movies(
+                cur,
+                pool,
+                people,
+                surveys,
+                by_id,
+                genre_map,
+                primary,
+                limit - len(suggestions),
+                relaxed=tier > 0,
+            )
         )
-
-    allowed = {mid for mid in by_id if mid not in seen and matches(mid)}
-    if not allowed:
+    if not suggestions:
         return {
             "suggestions": [],
             "eligible": 0,
+            "more": False,
             "empty_reason": empty_reason(by_id, genre_map, surveys, settings, seen),
         }
-    cur.execute(MOVIE_STATS_SQL, (list(allowed),))
-    ranked = []
-    for mid, count, total in cur:
-        stats = smooth_mean(float(total), count), math.log1p(count)
-        film = by_id[mid]
-        names = sorted(genre_map.get(mid, set()))
-
-        reasons = []
-        raw = []
-        for person, s in zip(people, surveys, strict=True):
-            raw.append(predicted_stars(film, names, stats, s))
-            picked = sorted(s["top_genres"].intersection(names))
-            if picked:
-                reasons.append(person["name"] + " · " + ", ".join(picked))
-            for p in named_people(s):
-                if (p["kind"] == "director" and p["name"] == film["director"]) or (
-                    p["kind"] == "actor" and p["name"] in film["actors"]
-                ):
-                    reasons.insert(0, f"{person['name']} picked {p['name']}")
-        stars = [min(5.0, max(1.0, x)) for x in raw]
-        avg, lowest, fit, penalty = group_score(stars)
-        if penalty:
-            reasons.insert(0, "Group adjustment for a prediction below 3")
-        members = [
-            dict(name=p["name"], stars=round(x, 1))
-            for p, x in zip(people, stars, strict=True)
-        ]
-        item = (
-            fit,
-            sum(raw) / len(raw),
-            count,
-            -mid,
-            dict(
-                movie_id=mid,
-                title=film["title"],
-                year=film["year"],
-                genre=primary.get(mid),
-                genres=names,
-                score=round(fit * 20, 1),
-                group_stars=round(fit, 1),
-                group_average=round(avg, 2),
-                lowest=round(lowest, 2),
-                members=members,
-                explanation=" • ".join([f"{fit:.1f}★ group fit", *reasons[:3]]),
-            ),
-        )
-        if len(ranked) < 10:
-            heapq.heappush(ranked, item)
-        else:
-            heapq.heappushpop(ranked, item)
-    ranked.sort(reverse=True)
-    return {"suggestions": [item[4] for item in ranked], "eligible": len(allowed)}
+    return {
+        "suggestions": suggestions,
+        "eligible": eligible,
+        "more": len(suggestions) < len(by_id) and limit < SHORTLIST_MAX,
+    }
 
 
 @app.post("/api/suggestions")
@@ -883,7 +949,10 @@ def suggestions():
             if any(p["name"].casefold() == name.casefold() for p in people):
                 raise Problem("Choose a different name for each person.")
             people.append(dict(name=name, survey=survey, uid=uid))
-        return jsonify(recommend(cur, people, people[0]["survey"]))
+        limit = data.get("limit", SHORTLIST_PAGE)
+        if type(limit) is not int or not 1 <= limit <= SHORTLIST_MAX:
+            raise Problem(f"Ask for 1 to {SHORTLIST_MAX} films.")
+        return jsonify(recommend(cur, people, people[0]["survey"], limit=limit))
 
 
 register_rooms(app, transaction, payload, recommend, guest_id)
@@ -899,7 +968,7 @@ def movies():
     with transaction() as cur:
         cur.execute(
             """
-            SELECT movie_id, title, year, genre, director
+            SELECT movie_id, title, year, genre, director, actors, tags
             FROM movies
             WHERE title ILIKE %s
             ORDER BY
@@ -911,7 +980,7 @@ def movies():
             (pattern, prefix),
         )
         found = []
-        for movie_id, title, year, genre, director in cur:
+        for movie_id, title, year, genre, director, actors, tags in cur:
             found.append(
                 dict(
                     movie_id=movie_id,
@@ -923,6 +992,8 @@ def movies():
                         if name.strip()
                     ],
                     director=director or "",
+                    actors=list(credit_names(actors)),
+                    tags=list(credit_names(tags)),
                 )
             )
     return jsonify({"movies": found})
@@ -958,6 +1029,30 @@ def people():
         )
         found = [{"name": row[0], "kind": row[1]} for row in cur.fetchall()]
     return jsonify({"people": found})
+
+
+@app.get("/api/tags")
+def tags():
+    query = request.args.get("q", "").strip()
+    if len(query) < 2:
+        return jsonify({"tags": []})
+    pattern = "%" + re.sub(r"([\\%_])", r"\\\1", query) + "%"
+    with transaction() as cur:
+        cur.execute(
+            """
+            SELECT btrim(tag_name) AS name, COUNT(*) AS n
+            FROM movies
+            CROSS JOIN LATERAL unnest(string_to_array(tags, '|')) AS tag_name
+            WHERE btrim(tag_name) ILIKE %s
+            GROUP BY btrim(tag_name)
+            HAVING btrim(tag_name) <> ''
+            ORDER BY n DESC, name
+            LIMIT 8
+            """,
+            (pattern,),
+        )
+        found = [row[0] for row in cur.fetchall()]
+    return jsonify({"tags": found})
 
 
 @app.get("/api/rate/<int:movie_id>")
