@@ -61,9 +61,10 @@ def validate_survey(raw):
         clean[key] = list(dict.fromkeys(value.strip() for value in values))
     if set(clean["eras"]) - ERA_IDS:
         raise Problem("Choose a listed release period.")
-    # An explicit full span and an untouched slider both have null bounds.
-    if raw.get("manual_period") is True:
-        clean["manual_period"] = True
+    # A deliberate empty selection looks just like an untouched field.
+    for key in ("manual_period", "manual_genres", "manual_tags"):
+        if raw.get(key) is True:
+            clean[key] = True
     for key in ("year_min", "year_max"):
         value = raw.get(key)
         if value is None:
@@ -320,6 +321,8 @@ def act(cur, state, data, recommend, guest_id):
         if result["suggestions"]:
             state["phase"] = "vote"
     elif action == "more" and phase == "vote":
+        if not state.get("more"):
+            raise Problem("No more films to show.")
         current = len(state["suggestions"])
         work = [
             dict(
@@ -329,14 +332,14 @@ def act(cur, state, data, recommend, guest_id):
             for p in people
         ]
         result = recommend(cur, work, people[0]["survey"], limit=current + 10)
-        if len(result["suggestions"]) <= current:
+        # Saving a rating after locking a film can change its rank. Keep the
+        # current ballot intact and append only new films, in recommendation order.
+        shown = {m["movie_id"] for m in state["suggestions"]}
+        extra = [m for m in result["suggestions"] if m["movie_id"] not in shown]
+        if not extra:
             raise Problem("No more films to show.")
-        kept = {str(m["movie_id"]) for m in result["suggestions"]}
-        for person in people:
-            person["votes"] = {
-                mid: vote for mid, vote in person["votes"].items() if mid in kept
-            }
-        state.update(result)
+        state["suggestions"].extend(extra[:10])
+        state["more"] = result["more"]
     elif action == "vote" and phase == "vote":
         movie = str(data.get("movie_id"))
         vote = data.get("vote")

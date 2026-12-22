@@ -945,6 +945,25 @@ def recommend(cur, people, settings, limit=SHORTLIST_PAGE):
             "more": False,
             "empty_reason": empty_reason(by_id, genre_map, surveys, settings, seen),
         }
+    # Describe only actual mismatches on the displayed films. No viewer
+    # identities or individual survey answers are needed here.
+    for movie in suggestions:
+        if not movie["relaxed"]:
+            continue
+        mid = movie["movie_id"]
+        genres = genre_map.get(mid, set())
+        missed = []
+        if vetoed_genres(genres, surveys):
+            missed.append("vetoed genre")
+        if mid in seen:
+            missed.append("already seen")
+        if not year_allowed(movie["year"], settings):
+            missed.append("release period")
+        if not wanted_genres(genres, surveys):
+            missed.append("wanted genre")
+        if not eligible_people(by_id[mid], surveys):
+            missed.append("actor or director")
+        movie["relaxed_filters"] = missed
     result = {
         "suggestions": suggestions,
         "eligible": eligible,
@@ -991,11 +1010,17 @@ def suggestions():
 register_rooms(app, transaction, payload, recommend, guest_id)
 
 
-@app.get("/api/movies")
-def movies():
-    query = " ".join(request.args.get("q", "").split())
-    if len(query) < 2:
-        return jsonify({"movies": []})
+# Treat common separators as spaces without changing stored titles or
+# interpreting literal SQL pattern characters as wildcards.
+TITLE_SEPARATORS = "·•‐‑‒–—−:-"
+TITLE_SPACES = str.maketrans(dict.fromkeys(TITLE_SEPARATORS, " "))
+
+
+def movie_matches(cur, query, year=None):
+    query = " ".join(query.translate(TITLE_SPACES).split())
+    if not query:
+        return []
+    single = len(query) == 1
     # MovieLens stores "Matrix, The". Match the display order during typing,
     # and rank the full title ahead of popular sequels before applying LIMIT.
     literal = re.sub(r"([\\%_])", r"\\\1", query)
@@ -1014,36 +1039,51 @@ def movies():
             stored = f"{rest[:i]}, {word}{rest[i:]}"
             exact.append(stored)
             alternate_prefixes.append(stored + "%")
-    else:
+    elif not single:
         exact.extend(f"{literal}, {word}" for word in ("The", "A", "An"))
+    contains = exact if single else [f"%{literal}%", *alternate_prefixes]
+    # Most titles contain ordinary spaces. Only normalize repeated whitespace
+    # and runs containing a separator, tab or non-breaking space.
+    spaces = f"[ ]*[\t\u00a0{TITLE_SEPARATORS}][ \t\u00a0{TITLE_SEPARATORS}]*|  +"
+    cur.execute(
+        """
+        SELECT movie_id, title, year, genre, director, actors, tags,
+               lookup ILIKE ANY (%s) AS exact_title
+        FROM (
+            SELECT movies.*, btrim(regexp_replace(title, %s, ' ', 'g')) AS lookup
+            FROM movies WHERE (%s IS NULL OR year = %s)
+                         AND (NOT %s OR length(title) = 1)
+        ) AS catalog
+        WHERE lookup ILIKE ANY (%s)
+        ORDER BY exact_title DESC, lookup ILIKE ANY (%s) DESC,
+          COALESCE(external_count, 0) DESC,
+          length(title), title, movie_id
+        LIMIT 20
+        """,
+        (exact, spaces, year, year, single, contains, [f"{literal}%", *alternate_prefixes]),
+    )
+    return cur.fetchall()
+
+
+@app.get("/api/movies")
+def movies():
+    query = " ".join(request.args.get("q", "").split())
+    if not query:
+        return jsonify({"movies": []})
+    # Parentheses specify a year. A bare number can also belong to the
+    # title, including titles with an alias such as Godzilla 2000.
+    dated = re.fullmatch(r"(.+) (?:\((\d{4})\)|(\d{4}))", query)
     with transaction() as cur:
-        cur.execute(
-            """
-            SELECT movie_id, title, year, genre, director, actors, tags,
-                   lookup ILIKE ANY (%s) AS exact_title
-            FROM (
-                SELECT movies.*,
-                       CASE WHEN strpos(title, '  ') > 0 OR strpos(title, chr(9)) > 0
-                                  OR strpos(title, chr(160)) > 0
-                            THEN regexp_replace(replace(title, chr(160), ' '),
-                                                '[[:space:]]+', ' ', 'g')
-                            ELSE title END AS lookup
-                FROM movies
-            ) AS catalog
-            WHERE lookup ILIKE ANY (%s)
-            ORDER BY exact_title DESC, lookup ILIKE ANY (%s) DESC,
-              COALESCE(external_count, 0) DESC,
-              length(title), title, movie_id
-            LIMIT 20
-            """,
-            (
-                exact,
-                [f"%{literal}%", *alternate_prefixes],
-                [f"{literal}%", *alternate_prefixes],
-            ),
-        )
+        if dated and dated[2]:
+            rows = movie_matches(cur, dated[1], int(dated[2]))
+        else:
+            rows = movie_matches(cur, query)
+            if dated and not any(
+                row[-1] or title_key(query) in title_keys(row[1]) for row in rows
+            ):
+                rows = movie_matches(cur, dated[1], int(dated[3])) or rows
         found = []
-        for movie_id, title, year, genre, director, actors, tags, exact_title in cur:
+        for movie_id, title, year, genre, director, actors, tags, exact_title in rows:
             # Keep the usual eight suggestions, plus exact namesakes such as
             # distinct releases of The Box that would otherwise be hidden.
             if len(found) >= 8 and not exact_title:
