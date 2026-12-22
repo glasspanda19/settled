@@ -94,7 +94,12 @@ def validate_survey(raw):
             or len(p["name"]) > 160
         ):
             raise Problem("Choose an actor or director from the list.")
-        clean["people"].append({"name": p["name"], "kind": p["kind"]})
+        person = {"name": p["name"], "kind": p["kind"]}
+        if p["kind"] == "director" and p.get("autofilled") is True:
+            person["autofilled"] = True
+        clean["people"].append(person)
+    if raw.get("skip_auto_directors") is True:
+        clean["skip_auto_directors"] = True
     clean["anchors"] = []
     for a in items("anchors", 20):
         if (
@@ -215,6 +220,10 @@ def public(code, state):
         )
         if info["eligible"] == 0:
             info["empty_reason"] = state.get("empty_reason")
+            if state["phase"] == "vote":
+                count = state.get("director_options", {}).get(me["id"])
+                if count:
+                    info["matches_without_directors"] = count
         shared = people[0]["survey"] or {}
         year_min, year_max = shared_years(shared)
         info["settings"] = dict(year_min=year_min, year_max=year_max)
@@ -223,6 +232,7 @@ def public(code, state):
 
 def reopen(state):
     state.pop("final_totals", None)
+    state.pop("director_options", None)
     state.update(phase="survey", suggestions=[], locked=None, eligible=None, more=False)
     state["round"] += 1
     for person in state["members"]:
@@ -295,7 +305,10 @@ def act(cur, state, data, recommend, guest_id):
         if not all(p["ready"] for p in people):
             raise Problem("Wait for everyone to submit their survey.", 409)
         work = [
-            dict(name=p["name"], survey=p["survey"], uid=guest_id(cur, p["viewer"]))
+            dict(
+                id=p["id"], name=p["name"], survey=p["survey"],
+                uid=guest_id(cur, p["viewer"]),
+            )
             for p in people
         ]
         result = recommend(cur, work, people[0]["survey"])
@@ -306,7 +319,10 @@ def act(cur, state, data, recommend, guest_id):
     elif action == "more" and phase == "vote":
         current = len(state["suggestions"])
         work = [
-            dict(name=p["name"], survey=p["survey"], uid=guest_id(cur, p["viewer"]))
+            dict(
+                id=p["id"], name=p["name"], survey=p["survey"],
+                uid=guest_id(cur, p["viewer"]),
+            )
             for p in people
         ]
         result = recommend(cur, work, people[0]["survey"], limit=current + 10)

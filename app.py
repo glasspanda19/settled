@@ -853,6 +853,35 @@ def rank_movies(cur, ids, people, surveys, by_id, genre_map, primary, limit, rel
     return [item[4] for item in ranked]
 
 
+def director_options(pool, by_id, people, settings):
+    """Count strict matches restored by clearing just one viewer's auto directors."""
+    picks = {
+        p["id"]: p["survey"]["people"] for p in people if p["survey"].get("people")
+    }
+    # A viewer's people picks are alternatives. Removing only some of them
+    # cannot open up the list if an actor or manual pick would still remain.
+    counts = {
+        key: 0
+        for key, names in picks.items()
+        if all(p.get("autofilled") and p["kind"] == "director" for p in names)
+    }
+    if not counts:
+        return {}
+    # Tier 2 already satisfies seen, veto and genre rules. Check the original
+    # period and count only films blocked by exactly one person's filter.
+    for mid in pool:
+        film = by_id[mid]
+        if not year_allowed(film["year"], settings):
+            continue
+        blocked = (
+            key for key, names in picks.items() if not film_matches_people(film, names)
+        )
+        first = next(blocked, None)
+        if first in counts and next(blocked, None) is None:
+            counts[first] += 1
+    return counts
+
+
 def recommend(cur, people, settings, limit=SHORTLIST_PAGE):
     if type(limit) is not int:
         limit = SHORTLIST_PAGE
@@ -915,11 +944,14 @@ def recommend(cur, people, settings, limit=SHORTLIST_PAGE):
             "more": False,
             "empty_reason": empty_reason(by_id, genre_map, surveys, settings, seen),
         }
-    return {
+    result = {
         "suggestions": suggestions,
         "eligible": eligible,
         "more": len(suggestions) < len(by_id) and limit < SHORTLIST_MAX,
     }
+    if not eligible and "id" in people[0]:
+        result["director_options"] = director_options(tiers[2], by_id, people, settings)
+    return result
 
 
 @app.post("/api/suggestions")
@@ -960,24 +992,44 @@ register_rooms(app, transaction, payload, recommend, guest_id)
 
 @app.get("/api/movies")
 def movies():
-    query = request.args.get("q", "").strip()
+    query = " ".join(request.args.get("q", "").split())
     if len(query) < 2:
         return jsonify({"movies": []})
-    pattern = "%" + re.sub(r"([\\%_])", r"\\\1", query) + "%"
-    prefix = re.sub(r"([\\%_])", r"\\\1", query) + "%"
+    # MovieLens stores "Matrix, The". Match the display order during typing,
+    # and rank the full title ahead of popular sequels before applying LIMIT.
+    literal = re.sub(r"([\\%_])", r"\\\1", query)
+    alternate_prefixes = []
+    exact = [literal]
+    article = re.fullmatch(r"(the|an|a) (.+)", literal, re.IGNORECASE)
+    if article:
+        word, rest = article.groups()
+        # A parenthesized alternate title follows the article in MovieLens.
+        base, opening, alias = rest.partition(" (")
+        stored = f"{base}, {word}{opening}{alias}"
+        exact.append(stored)
+        alternate_prefixes = (
+            [stored + "%"] if opening else [f"{rest}%, {word}", f"{rest}%, {word} (%"]
+        )
+    else:
+        exact.extend(f"{literal}, {word}" for word in ("The", "A", "An"))
     with transaction() as cur:
         cur.execute(
             """
             SELECT movie_id, title, year, genre, director, actors, tags
             FROM movies
-            WHERE title ILIKE %s
+            WHERE title ILIKE ANY (%s)
             ORDER BY
-              CASE WHEN title ILIKE %s THEN 0 ELSE 1 END,
+              CASE WHEN title ILIKE ANY (%s) THEN 0
+                   WHEN title ILIKE ANY (%s) THEN 1 ELSE 2 END,
               COALESCE(external_count, 0) DESC,
-              title
+              length(title), title, movie_id
             LIMIT 8
             """,
-            (pattern, prefix),
+            (
+                [f"%{literal}%", *alternate_prefixes],
+                exact,
+                [f"{literal}%", *alternate_prefixes],
+            ),
         )
         found = []
         for movie_id, title, year, genre, director, actors, tags in cur:
