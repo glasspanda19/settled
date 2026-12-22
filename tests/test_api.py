@@ -230,6 +230,8 @@ def test_movie_search_separators_single_letters_and_years(client, db):
         ("Spider Man Returns", 2018), ("Spider-Man: Homecoming", 2017),
         ("Godzilla 2000 (Gojira ni-sen mireniamu)", 1999), ("Godzilla Returns", 2000),
         ("Schindler's List", 1993), ("Ocean’s Eleven", 2001),
+        ("Misérables, Les", 2012), ("Pokémon: Detective Pikachu", 2019),
+        ("Leon: The Professional", 1994), ("Mariachi, El", 1992),
     ]
     with db, db.cursor() as cur:
         cur.executemany(
@@ -253,6 +255,12 @@ def test_movie_search_separators_single_letters_and_years(client, db):
             assert search("The Lion King" + suffix) == [94004]
         assert search("Schindler’s List") == [94013]
         assert search("Ocean's Eleven(2001)") == [94014]
+        for q in ("Les Misérables", "Les Miserables", "Misérables, Les"):
+            assert search(q + " (2012)") == [94015]
+        assert search("Les Miserables (2019)") == []
+        assert search("Pokemon Detective Pikachu") == [94016]
+        assert search("Léon: The Professional") == [94017]
+        assert search("El Mariachi") == [94018]
         assert search("The Lion King 2019") == [94005]
         assert search("The Lion King (2001)") == []
         assert search("Blade Runner 2049") == [94006]
@@ -263,7 +271,7 @@ def test_movie_search_separators_single_letters_and_years(client, db):
         assert search(" ") == search("%") == search("_") == []
     finally:
         with db, db.cursor() as cur:
-            cur.execute("DELETE FROM movies WHERE movie_id BETWEEN 94000 AND 94014")
+            cur.execute("DELETE FROM movies WHERE movie_id BETWEEN 94000 AND 94018")
 
 
 def test_people(client):
@@ -536,6 +544,7 @@ def test_room_remembers_manual_period_and_actor_origin(client):
         "manual_genres": True,
         "manual_tags": True,
         "dismissed_actors": ["Skipped"],
+        "dismissed_directors": ["Another"],
         "people": [
             {"kind": "actor", "name": "Auto", "autofilled": True},
             {"kind": "actor", "name": "Manual"},
@@ -549,6 +558,28 @@ def test_room_remembers_manual_period_and_actor_origin(client):
     assert saved["manual_genres"] is saved["manual_tags"] is True
     assert saved["people"] == answers["people"]
     assert saved["dismissed_actors"] == ["Skipped"]
+    assert saved["dismissed_directors"] == ["Another"]
+
+
+def test_stale_survey_cannot_replace_another_tabs_answers(client):
+    url = "/api/rooms/" + client.post("/api/rooms", json={"name": "Host"}).json["code"]
+
+    def submit(genre, version):
+        return client.post(
+            url,
+            json=dict(
+                action="submit", round=1, survey_version=version,
+                survey={"top_genres": [genre]},
+            ),
+        )
+
+    saved = submit("Comedy", 0)
+    assert saved.status_code == 200
+    assert submit("Action", 0).status_code == 409
+    assert client.post(url, json=dict(action="edit", round=1)).status_code == 200
+    assert submit("Action", 0).status_code == 409
+    assert client.get(url).json["survey"]["top_genres"] == ["Comedy"]
+    assert submit("Drama", saved.json["survey_version"]).status_code == 200
 
 
 def test_room_checks_dismissed_actors(client):
@@ -572,6 +603,7 @@ def test_room_conflict_and_recovery(client):
     )
     conflict = client.post(url, json={"action": "generate", "round": 1}).json
     assert conflict["phase"] == "vote" and conflict["eligible"] == 0
+    assert "vetoed" in conflict["empty_reason"]
     assert len(conflict["suggestions"]) == 10
     assert all(m["relaxed"] for m in conflict["suggestions"])
     for movie in conflict["suggestions"]:
@@ -804,6 +836,9 @@ def test_load_more_appends_ranked_films(client, db):
         expanded = host.post(url, json={"action": "more", "round": 2}).json
         assert len(expanded["suggestions"]) == 15 and not expanded["more"]
         assert expanded["votes"][str(movie)] == 1
+        duplicate = host.post(url, json=dict(action="more", round=2, shown=10))
+        assert duplicate.status_code == 200
+        assert duplicate.json == expanded
         assert (
             host.post(url, json={"action": "more", "round": 2}).status_code == 400
         )

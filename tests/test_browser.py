@@ -189,6 +189,42 @@ def walkthrough(base, screens=None):
         expect(editor.locator(".winner")).to_contain_text("Saved 4★ for " + twin)
         editor.close()
 
+        # Dropping one director must survive both a lost reply and later film changes.
+        editor = page(375, 844)
+        editor.goto(base)
+        editor.get_by_label("Your name").fill("Jo")
+        click(editor, "Create room")
+        field = editor.get_by_placeholder("Search a film")
+        like("The Matrix")
+        field.fill("Twin")
+        other = "Twin · 2001 · Sam Sample · #97001"
+        editor.get_by_role("option", name=other, exact=True).click()
+        editor.get_by_text("People & tags", exact=False).click()
+        click(editor, "Sample · director ×")
+
+        def lose_reply(route):
+            if route.request.method == "POST":
+                assert route.fetch().ok
+                route.abort()
+            else:
+                route.continue_()
+
+        editor.route("**/api/rooms/*", lose_reply)
+        click(editor, "Submit survey")
+        expect(editor.get_by_role("button", name="Edit answers")).to_be_visible()
+        expect(editor.get_by_role("alert")).to_have_count(0)
+        editor.unroute("**/api/rooms/*", lose_reply)
+        editor.reload()
+        click(editor, "Edit answers")
+        click(editor, other + " ×")
+        like("Galaxy Quest")
+        editor.get_by_text("People & tags", exact=False).click()
+        expect(editor.get_by_text("Sample · director ×", exact=True)).to_have_count(0)
+        editor.get_by_placeholder("Search a name").fill("Sample")
+        editor.get_by_role("option", name="Sample · director", exact=True).click()
+        expect(editor.get_by_text("Sample · director ×", exact=True)).to_be_visible()
+        editor.close()
+
         host = page(1366, 920)
         guest = page(390, 844)
         host.goto(base)
