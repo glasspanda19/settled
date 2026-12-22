@@ -1014,6 +1014,9 @@ register_rooms(app, transaction, payload, recommend, guest_id)
 # interpreting literal SQL pattern characters as wildcards.
 TITLE_SEPARATORS = "·•‐‑‒–—−:-"
 TITLE_SPACES = str.maketrans(dict.fromkeys(TITLE_SEPARATORS, " "))
+TITLE_PUNCTUATION = "’‘ʼ＇（）"
+TITLE_ASCII = "''''()"
+TITLE_TRANSLATION = str.maketrans(TITLE_PUNCTUATION, TITLE_ASCII)
 
 
 def movie_matches(cur, query, year=None):
@@ -1050,7 +1053,9 @@ def movie_matches(cur, query, year=None):
         SELECT movie_id, title, year, genre, director, actors, tags,
                lookup ILIKE ANY (%s) AS exact_title
         FROM (
-            SELECT movies.*, btrim(regexp_replace(title, %s, ' ', 'g')) AS lookup
+            SELECT movies.*, btrim(regexp_replace(
+                CASE WHEN %s THEN translate(title, %s, %s) ELSE title END,
+                %s, ' ', 'g')) AS lookup
             FROM movies WHERE (%s IS NULL OR year = %s)
                          AND (NOT %s OR length(title) = 1)
         ) AS catalog
@@ -1060,19 +1065,22 @@ def movie_matches(cur, query, year=None):
           length(title), title, movie_id
         LIMIT 20
         """,
-        (exact, spaces, year, year, single, contains, [f"{literal}%", *alternate_prefixes]),
+        (
+            exact, any(c in query for c in "'()"), TITLE_PUNCTUATION, TITLE_ASCII,
+            spaces, year, year, single, contains, [f"{literal}%", *alternate_prefixes],
+        ),
     )
     return cur.fetchall()
 
 
 @app.get("/api/movies")
 def movies():
-    query = " ".join(request.args.get("q", "").split())
+    query = " ".join(request.args.get("q", "").translate(TITLE_TRANSLATION).split())
     if not query:
         return jsonify({"movies": []})
     # Parentheses specify a year. A bare number can also belong to the
     # title, including titles with an alias such as Godzilla 2000.
-    dated = re.fullmatch(r"(.+) (?:\((\d{4})\)|(\d{4}))", query)
+    dated = re.fullmatch(r"(.+?)(?: *\( *(\d{4}) *\)| (\d{4}))", query)
     with transaction() as cur:
         if dated and dated[2]:
             rows = movie_matches(cur, dated[1], int(dated[2]))

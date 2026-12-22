@@ -104,6 +104,14 @@ def validate_survey(raw):
         clean["people"].append(person)
     if raw.get("skip_auto_directors") is True:
         clean["skip_auto_directors"] = True
+    # The survey retains up to 12 actor credits for each of 20 liked films.
+    dismissed = items("dismissed_actors", 240)
+    if dismissed:
+        if any(
+            not isinstance(n, str) or not n.strip() or len(n) > 160 for n in dismissed
+        ):
+            raise Problem("Check the dismissed actors.")
+        clean["dismissed_actors"] = list(dict.fromkeys(n.strip() for n in dismissed))
     clean["anchors"] = []
     for a in items("anchors", 20):
         if (
@@ -123,6 +131,8 @@ def validate_survey(raw):
             continue
         seen_liked.add(movie_id)
         entry = {"movie_id": movie_id}
+        if film.get("ambiguous_title") is True:
+            entry["ambiguous_title"] = True
         if isinstance(film.get("title"), str) and film["title"].strip():
             entry["title"] = film["title"].strip()[:256]
         if type(film.get("year")) is int:
