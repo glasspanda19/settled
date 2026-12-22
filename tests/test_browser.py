@@ -72,6 +72,54 @@ def walkthrough(base, screens=None):
         assert viewer.evaluate("document.documentElement.scrollWidth") == 375
         viewer.close()
 
+        # A manual actor can also be the only actor shared by two liked films.
+        # Reopening a submitted survey must preserve the user's choices.
+        editor = page(390, 844)
+        editor.goto(base)
+        editor.get_by_label("Your name").fill("Jo")
+        click(editor, "Create room")
+        field = editor.get_by_placeholder("Search a film")
+        actor = editor.get_by_text("Alex 1 · actor ×", exact=True)
+
+        def like(title):
+            field.fill(title)
+            editor.get_by_role("option", name=f"{title} · 1999", exact=True).click()
+
+        def choose_actor():
+            editor.get_by_placeholder("Search a name").fill("Alex 1")
+            editor.get_by_role("option", name="Alex 1 · actor", exact=True).click()
+
+        like("The Matrix")
+        click(editor, "Clear auto-filled directors")
+        editor.get_by_text("People & tags", exact=False).click()
+        like("Galaxy Quest")
+        expect(actor).to_be_visible()
+        click(editor, "Galaxy Quest ×")
+        expect(actor).to_have_count(0)
+        choose_actor()
+        editor.get_by_label("End era").press("End")
+        editor.get_by_label("Start era").press("Home")
+        expect(editor.locator(".range-value")).to_have_text("Any era")
+        like("Galaxy Quest")
+        expect(editor.locator(".range-value")).to_have_text("Any era")
+        click(editor, "Submit survey")
+        editor.get_by_role("button", name="Edit answers").wait_for()
+        editor.reload()
+        click(editor, "Edit answers")
+        click(editor, "Galaxy Quest ×")
+        editor.get_by_text("People & tags", exact=False).click()
+        expect(actor).to_be_visible()
+        expect(editor.locator(".range-value")).to_have_text("Any era")
+
+        # Explicitly selecting a suggested actor should pin a single copy.
+        click(editor, "Alex 1 · actor ×")
+        like("Galaxy Quest")
+        expect(actor).to_be_visible()
+        choose_actor()
+        click(editor, "Galaxy Quest ×")
+        expect(actor).to_be_visible()
+        editor.close()
+
         host = page(1366, 920)
         guest = page(390, 844)
         host.goto(base)
@@ -211,8 +259,8 @@ def test_browser():
                 ("|".join(f"Alex {i}" for i in range(1, 9)),),
             )
             cur.execute(
-                """INSERT INTO movies(movie_id,title,year,genre,director)
-                   VALUES (2571,'Matrix, The',1999,'Action','Sample')"""
+                """INSERT INTO movies(movie_id,title,year,genre,director,actors)
+                   VALUES (2571,'Matrix, The',1999,'Action','Sample','Alex 1')"""
             )
         server = make_server("127.0.0.1", 0, app, threaded=True)
         t = Thread(target=server.serve_forever, daemon=True)

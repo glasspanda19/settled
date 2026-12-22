@@ -187,6 +187,39 @@ def test_movie_search_titles_and_literal_characters(client, db):
             cur.execute("DELETE FROM movies WHERE movie_id BETWEEN 92000 AND 92018")
 
 
+def test_movie_search_parentheses_spaces_and_remakes(client, db):
+    titles = [
+        "Human Centipede II (Full Sequence), The",
+        "Man Escaped, A (Un  condamné à mort)",
+        "Good Job:  Stories of the FDNY, A",
+        "Example (Part Two), The (Alternate title)",
+        "LEGO House –\u00a0Home of the Brick",
+    ] + ["Box, The"] * 10
+    with db, db.cursor() as cur:
+        cur.executemany(
+            "INSERT INTO movies(movie_id,title,year) VALUES(%s,%s,%s)",
+            [(93000 + i, title, 1990 + i) for i, title in enumerate(titles)],
+        )
+
+    def ids(query):
+        res = client.get("/api/movies", query_string={"q": query})
+        assert res.status_code == 200
+        return {movie["movie_id"] for movie in res.json["movies"]}
+
+    try:
+        assert ids("The Human Centipede II (Full Sequence)") == {93000}
+        assert ids("The Human Centipede II (Full") == {93000}
+        assert ids("A Man Escaped (Un condamné à mort)") == {93001}
+        assert ids("A Good Job: Stories of the FDNY") == {93002}
+        assert ids("The Example (Part Two) (Alternate title)") == {93003}
+        assert ids("LEGO House – Home of the Brick") == {93004}
+        assert ids("The Box") == set(range(93005, 93015))
+        assert len(ids("The Bo")) == 8
+    finally:
+        with db, db.cursor() as cur:
+            cur.execute("DELETE FROM movies WHERE movie_id BETWEEN 93000 AND 93014")
+
+
 def test_people(client):
     person = {"name": "Sigourney Weaver", "kind": "actor"}
     assert person in client.get("/api/people?q=weaver").json["people"]
@@ -448,6 +481,23 @@ def test_director_hint_only_for_the_affected_viewer(client, auto, extra, other, 
     opened = client.post(url, json=dict(action="reopen", round=2)).json
     assert opened["phase"] == "survey"
     assert "matches_without_directors" not in guest.get(url).json
+
+
+def test_room_remembers_manual_period_and_actor_origin(client):
+    url = "/api/rooms/" + client.post("/api/rooms", json={"name": "Host"}).json["code"]
+    answers = {
+        "manual_period": True,
+        "people": [
+            {"kind": "actor", "name": "Auto", "autofilled": True},
+            {"kind": "actor", "name": "Manual"},
+        ],
+    }
+    response = client.post(url, json=dict(action="submit", round=1, survey=answers))
+    assert response.status_code == 200
+    saved = client.get(url).json["survey"]
+    assert saved["year_min"] is None and saved["year_max"] is None
+    assert saved["manual_period"] is True
+    assert saved["people"] == answers["people"]
 
 
 def test_room_conflict_and_recovery(client):
