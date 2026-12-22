@@ -1,5 +1,7 @@
 import { useEffect, useState, useRef } from "react";
 import { api } from "./api";
+import { filmTitle } from "./filmTitle";
+
 export function fresh() {
   return {
     top_genres: [],
@@ -275,10 +277,6 @@ function Tags({ values, set }) {
   );
 }
 
-function filmTitle(text) {
-  return (text || "").replace(/^(.+), (The|A|An)$/, "$2 $1");
-}
-
 function sameList(left, right) {
   const a = left || [];
   const b = right || [];
@@ -291,7 +289,10 @@ function samePeople(left, right) {
   return (
     a.length === b.length &&
     a.every(
-      (person, i) => person.name === b[i]?.name && person.kind === b[i]?.kind,
+      (person, i) =>
+        person.name === b[i]?.name &&
+        person.kind === b[i]?.kind &&
+        person.autofilled === b[i]?.autofilled,
     )
   );
 }
@@ -315,7 +316,7 @@ function sharedNames(films, key) {
     .map(([name]) => name);
 }
 
-function suggestionsFrom(films, eras) {
+function suggestionsFrom(films, eras, skipDirectors) {
   const genres = new Map();
   const directors = [];
   let earliest = null;
@@ -327,7 +328,7 @@ function suggestionsFrom(films, eras) {
       genres.set(genre, { count: current.count + 1, order: current.order });
       seen += 1;
     }
-    if (film.director && !directors.includes(film.director))
+    if (!skipDirectors && film.director && !directors.includes(film.director))
       directors.push(film.director);
     if (film.year) {
       earliest = earliest == null ? film.year : Math.min(earliest, film.year);
@@ -341,6 +342,7 @@ function suggestionsFrom(films, eras) {
   const people = directors.slice(0, 20).map((name) => ({
     name,
     kind: "director",
+    autofilled: true,
   }));
   for (const name of sharedNames(films, "actors")) {
     if (people.length >= 20) break;
@@ -364,9 +366,14 @@ function suggestionsFrom(films, eras) {
   return { top_genres, people, tags, year_min, year_max, eras: eraIds };
 }
 
+function autoDirector(person) {
+  return person.kind === "director" && person.autofilled === true;
+}
+
 function applyLiked(profile, liked, eras, host) {
-  const previous = suggestionsFrom(profile.liked || [], eras);
-  const next = suggestionsFrom(liked, eras);
+  const skip = profile.skip_auto_directors;
+  const previous = suggestionsFrom(profile.liked || [], eras, skip);
+  const next = suggestionsFrom(liked, eras, skip);
   const values = { liked };
   const genres = profile.top_genres || [];
   if (
@@ -382,8 +389,15 @@ function applyLiked(profile, liked, eras, host) {
       (genre) => !(profile.veto_genres || []).includes(genre),
     );
   }
-  if (!profile.people?.length || samePeople(profile.people, previous.people))
+  if (!profile.people?.length || samePeople(profile.people, previous.people)) {
     values.people = next.people;
+  } else {
+    // Preserve manual picks, but don't leave a director from a removed film.
+    values.people = profile.people.filter(
+      (p) => !autoDirector(p) || liked.some((film) => film.director === p.name),
+    );
+  }
+  if (!liked.length) values.skip_auto_directors = false;
   if (!profile.tags?.length || sameList(profile.tags, previous.tags))
     values.tags = next.tags;
   if (
@@ -406,7 +420,9 @@ export function LikedFilms({ profile, change, eras, host }) {
     [active, focus] = useState(0);
   const [retry, again] = useState(0);
   const menu = useRef(null);
+  const clearDirectors = useRef(null);
   const liked = profile?.liked || [];
+  const directors = (profile.people || []).filter(autoDirector).map((p) => p.name);
   useEffect(() => {
     if (!list.length) return;
     menu.current.scrollIntoView({ block: "nearest" });
@@ -445,8 +461,13 @@ export function LikedFilms({ profile, change, eras, host }) {
       note("Choose up to 20 films.");
       return;
     }
-    if (!liked.some((item) => item.movie_id === film.movie_id))
+    if (!liked.some((item) => item.movie_id === film.movie_id)) {
       change(applyLiked(profile, [...liked, film], eras, host));
+      // Keep the new filter visible above the sticky submit bar on phones.
+      requestAnimationFrame(() =>
+        clearDirectors.current?.scrollIntoView({ block: "nearest" }),
+      );
+    }
     search("");
   };
   return (
@@ -457,8 +478,8 @@ export function LikedFilms({ profile, change, eras, host }) {
       </div>
       <p className="hint">
         {host
-          ? "Search films you already like. We’ll fill genres, the release period, and directors from them. Two or more films also fill shared actors and tags. You can edit those answers below."
-          : "Search films you already like. We’ll fill genres and directors from them. Two or more films also fill shared actors and tags. You can edit those answers below."}
+          ? "Pick films to suggest genres, a release period and directors. Two or more films can also suggest shared actors and tags."
+          : "Pick films to suggest genres and directors. Two or more films can also suggest shared actors and tags."}
       </p>
       <div
         className="search"
@@ -560,6 +581,35 @@ export function LikedFilms({ profile, change, eras, host }) {
           ))}
         </div>
       </div>
+      {directors.length > 0 && (
+        <div className="line director-filter">
+          <span className="hint">
+            {directors.length !== profile.people.length
+              ? "Clear these directors to keep only your other picks"
+              : directors.length === 1
+                ? "Exact matches must have this director"
+                : "Exact matches must have one of these directors"}{" "}
+            · <strong>{directors.join(", ")}</strong>
+          </span>
+          <button
+            ref={clearDirectors}
+            type="button"
+            onClick={() =>
+              change({
+                people: profile.people.filter((p) => !autoDirector(p)),
+                skip_auto_directors: true,
+              })
+            }
+          >
+            Clear auto-filled directors
+          </button>
+        </div>
+      )}
+      {profile.skip_auto_directors && liked.length > 0 && (
+        <p role="status" className="hint">
+          Director autofill is off. Your liked films still influence ranking.
+        </p>
+      )}
     </section>
   );
 }
@@ -722,10 +772,20 @@ export default function Taste({ profile, change, genres }) {
           People &amp; tags <small>Optional</small>
         </summary>
         <p className="hint">
-          Only films with these actors or directors stay on the list. Tags
-          steer ranking without hiding other films.
+          Exact matches include at least one of your selected actors or
+          directors. Tags influence ranking.
         </p>
-        <People values={profile.people} set={(people) => change({ people })} />
+        <People
+          values={profile.people}
+          set={(people) =>
+            change({
+              people,
+              skip_auto_directors:
+                profile.skip_auto_directors ||
+                (profile.people.some(autoDirector) && !people.some(autoDirector)),
+            })
+          }
+        />
         <Tags
           values={profile.tags || []}
           set={(tags) => change({ tags })}

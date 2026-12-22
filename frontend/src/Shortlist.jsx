@@ -1,9 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
-
-function title(text) {
-  return text.replace(/^(.+), (The|A|An)$/, "$2 $1");
-}
+import { filmTitle as title } from "./filmTitle";
 
 function LogRating({ movie, onSaved }) {
   const [stars, rate] = useState(4),
@@ -137,10 +134,27 @@ export default function Shortlist({ result, room, send, back, busy, onSaved }) {
               result.eligible ? ` · ${result.eligible} matched every filter` : ""
             }. Votes decide the order. Group fit breaks ties.`}
           </p>
-          {cards.some((m) => m.relaxed) && (
+          {result.eligible === 0 ? (
+            <p className="hint">
+              No film matched every filter. These are near matches.
+            </p>
+          ) : cards.some((m) => m.relaxed) ? (
             <p className="hint">
               Some titles fall outside the original filters so the list can stay
               full.
+            </p>
+          ) : null}
+          {!locked && room?.matches_without_directors > 0 && (
+            <p className="hint">
+              <strong>
+                {room.matches_without_directors}{" "}
+                {room.matches_without_directors === 1 ? "film" : "films"} would
+                match without your auto-filled director filter.
+              </strong>{" "}
+              {room.isHost
+                ? "Reopen the survey"
+                : "Ask the host to reopen the survey"}
+              , then select “Clear auto-filled directors” under Films you liked.
             </p>
           )}
         </div>
