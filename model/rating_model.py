@@ -1,19 +1,27 @@
-# V2 ridge equation from model_v2.py.
-# Lambda 3162.28, interaction term off, prior from the 70% training split.
+# V2 ridge equation from model_v2.py, fit on MovieLens 32M.
+# Lambda 316.228, interaction term off, prior from the 70% training split.
 # yhat = clip(intercept + coefficients · features, 1, 5)
 
-INTERCEPT = -7.424801
-COEF_USER = -0.267871
-COEF_MOVIE = 0.747376
-COEF_ALL_GENRES = 0.607282
-COEF_DIRECTOR = 0.324278
-COEF_ACTORS = 0.602919
-COEF_DECADE = 0.343657
-COEF_TAGS = 0.642937
-COEF_LOG_MOVIE_COUNT = 0.043349
+INTERCEPT = -7.133735
+COEF_USER = -0.336828
+COEF_MOVIE = 0.745067
+COEF_ALL_GENRES = 0.755415
+COEF_DIRECTOR = 0.382744
+COEF_ACTORS = 0.475224
+COEF_DECADE = 0.386325
+COEF_TAGS = 0.602552
+COEF_LOG_MOVIE_COUNT = 0.000630
 
 PRIOR_COUNT = 5
-GLOBAL_PRIOR = 3.581845
+GLOBAL_PRIOR = 3.554674
+# Extra serving weight on how far actor and director taste sits from the prior.
+# A blank survey stays on the fitted equation. Named favorites and rating history move more.
+DIRECTOR_EMPHASIS = 2.0
+ACTOR_EMPHASIS = 2.0
+
+
+def emphasize(value: float, scale: float, prior: float = GLOBAL_PRIOR) -> float:
+    return prior + scale * (value - prior)
 
 
 def smooth_mean(

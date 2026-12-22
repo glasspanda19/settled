@@ -14,7 +14,13 @@ from app import (
     read_survey,
     resolve_history,
 )
-from model.rating_model import predict_rating, smooth_mean
+from model.rating_model import (
+    ACTOR_EMPHASIS,
+    DIRECTOR_EMPHASIS,
+    emphasize,
+    predict_rating,
+    smooth_mean,
+)
 from tests.local_pg import ROOT, temporary_database
 
 
@@ -51,11 +57,11 @@ def suggest(client, **data):
             {3175, 3361},
         ),
         (dict(top_genres=["Comedy"], group=[dict(veto_genres=["Comedy"])]), set()),
+        (dict(year_min=2000, year_max=2009), {3535}),
         (dict(eras=["2000s"]), {3535}),
-        (dict(eras=["2020s"]), set()),
-        (dict(eras=["1990s"], top_genres=["Comedy"]), {3175}),
-        (dict(eras=["2000s", "1990s"], top_genres=["Comedy"]), {3175, 3535}),
-        (dict(english_only=True), {3175}),
+        (dict(year_min=2020, year_max=2023), set()),
+        (dict(year_min=1990, year_max=1999, top_genres=["Comedy"]), {3175}),
+        (dict(year_min=1990, year_max=2009, top_genres=["Comedy"]), {3175, 3535}),
         (
             dict(top_genres=["Horror"], anchors=[dict(movie_id=1985, rating="liked")]),
             {3535},
@@ -79,7 +85,11 @@ def test_eligibility(client, data, expected):
 def test_empty_results_explain_seen_without_relaxing_filters(client):
     result = client.post(
         "/api/suggestions",
-        json={"eras": ["2000s"], "history": [{"movie_id": 3535, "rating": 4}]},
+        json={
+            "year_min": 2000,
+            "year_max": 2009,
+            "history": [{"movie_id": 3535, "rating": 4}],
+        },
     ).json
     assert not result["suggestions"] and result["eligible"] == 0
     assert "already rated" in result["empty_reason"]
@@ -90,10 +100,11 @@ def test_empty_results_explain_seen_without_relaxing_filters(client):
     [
         {"top_genres": ["Horror"], "veto_genres": ["Horror"]},
         {"eras": ["future"]},
+        {"year_min": "soon"},
+        {"year_min": 2000, "year_max": 1990},
         {"veto_genres": ["A", "B", "C", "D"]},
         {"group": [{"name": "You"}]},
         {"group": [{}] * 12},
-        {"critic": "unknown"},
         {"user_id": -2},
         {"history": [{"movie_id": 1, "rating": 6}]},
     ],
@@ -104,7 +115,18 @@ def test_invalid_survey(client, data):
 
 def test_available_periods_and_familiar_films(client):
     catalog = client.get("/api/genres").json
-    assert catalog["eras"][0] == dict(id="2000s", label="2000")
+    assert [era["id"] for era in catalog["eras"]] == [
+        "silent",
+        "golden",
+        "new_hollywood",
+        "80s",
+        "90s",
+        "2000s",
+        "2010s",
+        "modern",
+    ]
+    assert catalog["eras"][0]["label"] == "Silent Era"
+    assert catalog["eras"][-1]["years"] == "2020–present"
     assert len(catalog["anchors"]) == 8
     assert {m["movie_id"] for m in catalog["anchors"]} <= set(
         client.get("/api/ids").json["movie_ids"]
@@ -145,14 +167,13 @@ def test_group_penalty():
     assert group_score([2, 4]) == (3, 2, 2, True)
 
 
-def test_rating_style(client):
-    def scores(style):
-        return {r["movie_id"]: r["group_stars"] for r in suggest(client, critic=style)}
-
-    easy, tough = scores("easy"), scores("tough")
-    assert max(easy.values()) < 5
-    for movie_id in easy:
-        assert easy[movie_id] - tough[movie_id] == pytest.approx(0.4)
+def test_dropped_controls_do_not_change_the_list(client):
+    plain = suggest(client)
+    assert suggest(client, english_only=True, critic="tough") == plain
+    assert (
+        client.post("/api/suggestions", json={"critic": "unknown"}).status_code
+        == 200
+    )
 
 
 def test_preview_deduplicates_and_matches_articles(client):
@@ -199,7 +220,8 @@ def test_imdb_import_checks_year_id_and_fallback(client):
     assert preview["report"] == {"matched": 2, "unmatched": 3, "duplicates": 1}
     assert not suggest(
         client,
-        eras=["1990s"],
+        year_min=1990,
+        year_max=1999,
         top_genres=["Comedy"],
         history=[dict(movie, title="银河追缉令")],
     )
@@ -449,9 +471,9 @@ def test_ambiguous_alias_is_not_a_match():
     assert ratings == {} and report["unmatched"] == 1
 
 
-def test_country_coverage_and_available_genres(client):
+def test_available_genres(client):
     data = client.get("/api/genres").json
-    assert data["english_eras"] == ["1990s"]
+    assert "english_eras" not in data
     assert "Comedy" in data["genres"] and "Musical" not in data["genres"]
 
 
@@ -477,8 +499,10 @@ def test_history_precedence_and_frozen_model():
         user_mean=smooth_mean(3, 2),
         movie_mean=smooth_mean(365, 100),
         user_all_genres=smooth_mean(7, 2),
-        user_director=smooth_mean(7, 2),
-        user_actors=(smooth_mean(7, 2) + smooth_mean(2, 1)) / 2,
+        user_director=emphasize(smooth_mean(7, 2), DIRECTOR_EMPHASIS),
+        user_actors=emphasize(
+            (smooth_mean(7, 2) + smooth_mean(2, 1)) / 2, ACTOR_EMPHASIS
+        ),
         user_decade=smooth_mean(7, 2),
         user_tags=smooth_mean(7, 2),
         log_movie_count=math.log1p(100),

@@ -16,7 +16,20 @@ from pathlib import Path
 import psycopg2
 from flask import Flask, g, jsonify, request, send_from_directory
 
-from model.rating_model import GLOBAL_PRIOR, raw_rating, smooth_mean
+from model.rating_model import (
+    ACTOR_EMPHASIS,
+    COEF_ACTORS,
+    COEF_ALL_GENRES,
+    COEF_DECADE,
+    COEF_DIRECTOR,
+    COEF_MOVIE,
+    COEF_TAGS,
+    COEF_USER,
+    DIRECTOR_EMPHASIS,
+    GLOBAL_PRIOR,
+    emphasize,
+    smooth_mean,
+)
 from rooms import ROOM_CAPACITY, Problem, register_rooms, validate_survey, viewer_name
 
 ROOT = Path(__file__).resolve().parent
@@ -105,35 +118,175 @@ def mean_affinity(names, affinities):
     return sum(affinities.get(n, GLOBAL_PRIOR) for n in names) / len(names)
 
 
-def predicted_stars(film, names, stats, survey):
-    affinities = survey["affinities"]
-    movie_mean, log_count = stats
-    return (
-        raw_rating(
-            user_mean=survey["user_mean"],
-            movie_mean=movie_mean,
-            user_all_genres=mean_affinity(names, affinities["genres"]),
-            user_director=affinities["directors"].get(film["director"], GLOBAL_PRIOR),
-            user_actors=mean_affinity(film["actors"], affinities["actors"]),
-            user_decade=affinities["decades"].get(film["year"] // 10, GLOBAL_PRIOR),
-            user_tags=mean_affinity(film["tags"], affinities["tags"]),
-            log_movie_count=log_count,
-        )
-        + survey["offset"]
+def mean_known_affinity(names, affinities):
+    known = [affinities[name] for name in names if name in affinities]
+    if not known:
+        return None
+    return sum(known) / len(known)
+
+
+def named_people(survey):
+    people = []
+    for person in survey.get("people") or []:
+        if not isinstance(person, dict):
+            continue
+        name = str(person.get("name", "")).strip()
+        kind = person.get("kind")
+        if name and kind in ("director", "actor"):
+            people.append({"name": name, "kind": kind})
+    return people
+
+
+def survey_has_taste(survey) -> bool:
+    return bool(
+        survey["top_genres"]
+        or named_people(survey)
+        or survey["seen_ids"]
+        or survey.get("saved_count")
     )
 
 
+def credit_affinity(names, affinities, favorites, scale):
+    """A named favorite keeps its own score instead of being averaged away."""
+    hits = [affinities[name] for name in names if name in favorites and name in affinities]
+    base = max(hits) if hits else mean_affinity(names, affinities)
+    return emphasize(base, scale)
+
+
+def predicted_stars(film, names, stats, survey):
+    movie_mean, _log_count = stats
+    if not survey_has_taste(survey):
+        return movie_mean
+
+    affinities = survey["affinities"]
+    people = named_people(survey)
+    directors = {p["name"] for p in people if p["kind"] == "director"}
+    actors = {p["name"] for p in people if p["kind"] == "actor"}
+    rated = bool(survey["seen_ids"] or survey.get("saved_count"))
+    director = film["director"]
+
+    # Mix only the signals this viewer actually supplied. movie_mean stays as
+    # the tie-break so two equally matching films still sort by rating.
+    weighted = [(COEF_MOVIE, movie_mean)]
+    if survey.get("saved_count"):
+        weighted.append((abs(COEF_USER), survey["user_mean"]))
+    if survey["top_genres"] or (rated and affinities["genres"]):
+        genre = mean_known_affinity(names, affinities["genres"])
+        if genre is None:
+            genre = mean_affinity(names, affinities["genres"])
+        weighted.append((COEF_ALL_GENRES, genre))
+    if directors or (rated and affinities["directors"]):
+        weighted.append(
+            (
+                COEF_DIRECTOR,
+                credit_affinity(
+                    [director] if director else [],
+                    affinities["directors"],
+                    directors,
+                    DIRECTOR_EMPHASIS,
+                ),
+            )
+        )
+    if actors or (rated and affinities["actors"]):
+        weighted.append(
+            (
+                COEF_ACTORS,
+                credit_affinity(
+                    film["actors"], affinities["actors"], actors, ACTOR_EMPHASIS
+                ),
+            )
+        )
+    if rated:
+        decade = affinities["decades"].get(film["year"] // 10)
+        if decade is not None:
+            weighted.append((COEF_DECADE, decade))
+        tags = mean_known_affinity(film["tags"], affinities["tags"])
+        if tags is not None:
+            weighted.append((COEF_TAGS, tags))
+    total = sum(weight for weight, _ in weighted)
+    return sum(weight * value for weight, value in weighted) / total
+
+
 ERA_RANGES = {
-    "2020s": (2020, 2029),
-    "2010s": (2010, 2019),
+    "silent": (1870, 1926),
+    "golden": (1927, 1959),
+    "new_hollywood": (1960, 1979),
+    "80s": (1980, 1989),
+    "90s": (1990, 1999),
     "2000s": (2000, 2009),
-    "1990s": (1990, 1999),
+    "2010s": (2010, 2019),
+    "modern": (2020, 2100),
+    "2020s": (2020, 2029),
     "older": (1870, 1989),
 }
-# Apply the survey adjustment once, after the frozen ridge equation.
-CRITIC_OFFSET = {"easy": 0.20, "balanced": 0.0, "tough": -0.20}
+ERAS = [
+    dict(
+        id="silent",
+        label="Silent Era",
+        start=1870,
+        end=1926,
+        years="Before 1927",
+        description="Silent films, early cinema",
+    ),
+    dict(
+        id="golden",
+        label="Golden Age",
+        start=1927,
+        end=1959,
+        years="1927–1959",
+        description="Classic Hollywood, musicals, film noir",
+    ),
+    dict(
+        id="new_hollywood",
+        label="New Hollywood",
+        start=1960,
+        end=1979,
+        years="1960–1979",
+        description="More experimental filmmaking, influential directors",
+    ),
+    dict(
+        id="80s",
+        label="80s",
+        start=1980,
+        end=1989,
+        years="1980–1989",
+        description="Blockbusters, action, adventure, practical effects",
+    ),
+    dict(
+        id="90s",
+        label="90s",
+        start=1990,
+        end=1999,
+        years="1990–1999",
+        description="Independent cinema, thrillers, iconic franchises",
+    ),
+    dict(
+        id="2000s",
+        label="2000s",
+        start=2000,
+        end=2009,
+        years="2000–2009",
+        description="Fantasy franchises, superhero beginnings, digital filmmaking",
+    ),
+    dict(
+        id="2010s",
+        label="2010s",
+        start=2010,
+        end=2019,
+        years="2010–2019",
+        description="Streaming growth, cinematic universes, modern storytelling",
+    ),
+    dict(
+        id="modern",
+        label="Modern",
+        start=2020,
+        end=2100,
+        years="2020–present",
+        description="Contemporary filmmaking and current releases",
+    ),
+]
 ANCHOR_STARS = {"loved": 5.0, "liked": 4.0, "meh": 2.0}
-ENGLISH_COUNTRIES = {"USA", "UK", "Canada", "Australia", "Ireland", "New Zealand"}
+FAVORITE_WEIGHT = 5
 
 MOVIE_GENRES_SQL = """
 SELECT movie_id, string_to_array(genre, '|')
@@ -183,14 +336,32 @@ def text_list(value, limit: int) -> list[str]:
     return chosen
 
 
-def year_allowed(year: int, eras: list[str]) -> bool:
-    if not eras:
-        return True
-    for era in eras:
-        bounds = ERA_RANGES.get(era)
-        if bounds and bounds[0] <= int(year) <= bounds[1]:
-            return True
-    return False
+def year_bounds(settings: dict) -> tuple[int | None, int | None]:
+    year_min = settings.get("year_min")
+    year_max = settings.get("year_max")
+    if type(year_min) is int or type(year_max) is int:
+        return (
+            year_min if type(year_min) is int else None,
+            year_max if type(year_max) is int else None,
+        )
+    ranges = [
+        ERA_RANGES[era]
+        for era in settings.get("eras") or []
+        if era in ERA_RANGES
+    ]
+    if not ranges:
+        return None, None
+    return min(low for low, _ in ranges), max(high for _, high in ranges)
+
+
+def year_allowed(year: int, settings: dict) -> bool:
+    year_min, year_max = year_bounds(settings)
+    value = int(year)
+    if year_min is not None and value < year_min:
+        return False
+    if year_max is not None and value > year_max:
+        return False
+    return True
 
 
 def empty_seeds() -> dict:
@@ -211,15 +382,21 @@ def credit_names(text):
 
 
 def read_survey(payload: dict) -> dict:
-    critic = payload.get("critic", "balanced")
     return {
-        "offset": CRITIC_OFFSET.get(critic, 0.0),
         "veto_genres": set(text_list(payload.get("veto_genres"), 3)),
         "top_genres": set(text_list(payload.get("top_genres"), 3)),
-        "eras": [era for era in text_list(payload.get("eras"), 5) if era in ERA_RANGES],
-        "english_only": bool(payload.get("english_only")),
+        "eras": [era for era in text_list(payload.get("eras"), 8) if era in ERA_RANGES],
+        "year_min": payload.get("year_min")
+        if type(payload.get("year_min")) is int
+        else None,
+        "year_max": payload.get("year_max")
+        if type(payload.get("year_max")) is int
+        else None,
         "anchors": payload.get("anchors")
         if isinstance(payload.get("anchors"), list)
+        else [],
+        "liked": payload.get("liked")
+        if isinstance(payload.get("liked"), list)
         else [],
         "history": payload.get("history")
         if isinstance(payload.get("history"), list)
@@ -228,6 +405,7 @@ def read_survey(payload: dict) -> dict:
         if isinstance(payload.get("people"), list)
         else [],
         "seen_ids": set(),
+        "saved_count": 0,
         "seeds": empty_seeds(),
     }
 
@@ -299,9 +477,17 @@ def apply_taste(
             continue
         if stars and movie_id in meta_by_id:
             rated_movies[movie_id] = stars
+    for item in survey["liked"]:
+        try:
+            movie_id = int(item["movie_id"] if isinstance(item, dict) else item)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if movie_id in meta_by_id:
+            rated_movies[movie_id] = 4.0
     # Explicit answers take precedence, followed by imports and saved ratings.
     # The user mean remains the mean of the saved ratings in the frozen model.
     saved = saved or {}
+    survey["saved_count"] = len(saved)
     survey["user_mean"] = smooth_mean(sum(saved.values()), len(saved))
     explicit = set(rated_movies)
     for movie_id, stars in saved.items():
@@ -327,9 +513,11 @@ def apply_taste(
         name = str(person.get("name", "")).strip()
         kind = person.get("kind")
         if kind == "director":
-            add_seed(seeds["directors"], name, 5.0)
+            for _ in range(FAVORITE_WEIGHT):
+                add_seed(seeds["directors"], name, 5.0)
         elif kind == "actor":
-            add_seed(seeds["actors"], name, 5.0)
+            for _ in range(FAVORITE_WEIGHT):
+                add_seed(seeds["actors"], name, 5.0)
 
     survey["affinities"] = {
         category: {
@@ -407,12 +595,6 @@ def genres():
                        ORDER BY 1""")
         names = [r[0] for r in cur]
         cur.execute(
-            """SELECT year, bool_or(country=ANY(%s))
-                       FROM movies GROUP BY year ORDER BY year""",
-            (sorted(ENGLISH_COUNTRIES),),
-        )
-        years = dict(cur.fetchall())
-        cur.execute(
             "SELECT EXISTS(SELECT FROM users WHERE browser_hash=%s)", (g.viewer,)
         )
         returning = cur.fetchone()[0]
@@ -422,21 +604,9 @@ def genres():
             ([1, 260, 318, 296, 2571, 593, 1197, 480],),
         )
         anchors = [dict(movie_id=mid, title=title) for mid, title in cur]
-    eras = []
-    english_eras = []
-    for key, (low, high) in ERA_RANGES.items():
-        available = [y for y in years if low <= y <= high]
-        if available:
-            if any(years[y] for y in available):
-                english_eras.append(key)
-            left, right = available[0], available[-1]
-            eras.append(
-                dict(id=key, label=str(left) if left == right else f"{left}–{right}")
-            )
     return jsonify(
         genres=names,
-        eras=eras,
-        english_eras=english_eras,
+        eras=ERAS,
         returning=returning,
         anchors=anchors,
     )
@@ -525,6 +695,69 @@ def eligible_genres(genres, surveys):
     )
 
 
+def film_matches_people(film, people):
+    if not people:
+        return True
+    for person in people:
+        if person["kind"] == "director" and person["name"] == film["director"]:
+            return True
+        if person["kind"] == "actor" and person["name"] in film["actors"]:
+            return True
+    return False
+
+
+def eligible_people(film, surveys):
+    # OR within one person's picks, AND across people. A blank list adds no constraint.
+    return all(film_matches_people(film, named_people(survey)) for survey in surveys)
+
+
+def empty_reason(by_id, genre_map, surveys, settings, seen):
+    vetoes = set().union(*(s["veto_genres"] for s in surveys))
+    if any(s["top_genres"] and s["top_genres"] <= vetoes for s in surveys):
+        return "All of one viewer’s picks were vetoed. Change a Want or Veto choice."
+
+    def genre_ok(mid):
+        return eligible_genres(genre_map.get(mid, set()), surveys)
+
+    def people_ok(mid):
+        return eligible_people(by_id[mid], surveys)
+
+    def era_ok(mid):
+        return year_allowed(by_id[mid]["year"], settings)
+
+    any_people = any(named_people(survey) for survey in surveys)
+    people_any = [mid for mid in by_id if people_ok(mid)]
+    people_era_unseen = [
+        mid for mid in people_any if mid not in seen and era_ok(mid)
+    ]
+    matching = [
+        mid
+        for mid in by_id
+        if genre_ok(mid) and people_ok(mid) and era_ok(mid)
+    ]
+    if any_people and not people_any:
+        return "No films match the chosen actors or directors. Change a people pick."
+    if any_people and not people_era_unseen:
+        if any(mid in seen and era_ok(mid) for mid in people_any):
+            return "All matching films were already rated. Try another genre or period."
+        return (
+            "No films by the chosen actors or directors fit this period. "
+            "Widen the period or change a people pick."
+        )
+    if any_people and people_era_unseen and not any(genre_ok(mid) for mid in people_era_unseen):
+        return (
+            "No films match both the chosen people and genres. "
+            "Change a Want or a people pick."
+        )
+    if matching and all(mid in seen for mid in matching):
+        return "All matching films were already rated. Try another genre or period."
+    if any(
+        mid not in seen and genre_ok(mid) and people_ok(mid) for mid in by_id
+    ):
+        return "This period is too narrow. Widen the era slider."
+    return "Widen the period or change a genre choice."
+
+
 def recommend(cur, people, settings):
     surveys = [read_survey(p["survey"]) for p in people]
     needs_titles = any(
@@ -558,37 +791,23 @@ def recommend(cur, people, settings):
         film = by_id[mid]
         return (
             eligible_genres(genre_map.get(mid, set()), surveys)
-            and year_allowed(film["year"], settings.get("eras", []))
-            and (
-                not settings.get("english_only") or film["country"] in ENGLISH_COUNTRIES
-            )
+            and year_allowed(film["year"], settings)
+            and eligible_people(film, surveys)
         )
 
     allowed = {mid for mid in by_id if mid not in seen and matches(mid)}
     if not allowed:
-        vetoes = set().union(*(s["veto_genres"] for s in surveys))
-        if any(s["top_genres"] and s["top_genres"] <= vetoes for s in surveys):
-            reason = (
-                "All of one viewer’s picks were vetoed. Change a Want or Veto choice."
-            )
-        elif any(matches(mid) for mid in seen if mid in by_id):
-            reason = (
-                "All matching films were already rated. Try another genre or period."
-            )
-        elif settings.get("english_only"):
-            reason = "Try a wider period, fewer genre rules or turning off the country filter."
-        else:
-            reason = "Widen the period or change a genre choice."
-        return {"suggestions": [], "eligible": 0, "empty_reason": reason}
+        return {
+            "suggestions": [],
+            "eligible": 0,
+            "empty_reason": empty_reason(by_id, genre_map, surveys, settings, seen),
+        }
     cur.execute(MOVIE_STATS_SQL, (list(allowed),))
-    # Only retain the best ten candidates and the best eligible favorite.
     ranked = []
-    best_favorite = None
     for mid, count, total in cur:
         stats = smooth_mean(float(total), count), math.log1p(count)
         film = by_id[mid]
         names = sorted(genre_map.get(mid, set()))
-        favorite = False
 
         reasons = []
         raw = []
@@ -597,11 +816,10 @@ def recommend(cur, people, settings):
             picked = sorted(s["top_genres"].intersection(names))
             if picked:
                 reasons.append(person["name"] + " · " + ", ".join(picked))
-            for p in s["people"]:
+            for p in named_people(s):
                 if (p["kind"] == "director" and p["name"] == film["director"]) or (
                     p["kind"] == "actor" and p["name"] in film["actors"]
                 ):
-                    favorite = True
                     reasons.insert(0, f"{person['name']} picked {p['name']}")
         stars = [min(5.0, max(1.0, x)) for x in raw]
         avg, lowest, fit, penalty = group_score(stars)
@@ -614,8 +832,8 @@ def recommend(cur, people, settings):
         item = (
             fit,
             sum(raw) / len(raw),
+            count,
             -mid,
-            favorite,
             dict(
                 movie_id=mid,
                 title=film["title"],
@@ -634,11 +852,7 @@ def recommend(cur, people, settings):
             heapq.heappush(ranked, item)
         else:
             heapq.heappushpop(ranked, item)
-        if favorite and (best_favorite is None or item > best_favorite):
-            best_favorite = item
     ranked.sort(reverse=True)
-    if best_favorite and not any(item[3] for item in ranked):
-        ranked[-1] = best_favorite
     return {"suggestions": [item[4] for item in ranked], "eligible": len(allowed)}
 
 
@@ -673,6 +887,45 @@ def suggestions():
 
 
 register_rooms(app, transaction, payload, recommend, guest_id)
+
+
+@app.get("/api/movies")
+def movies():
+    query = request.args.get("q", "").strip()
+    if len(query) < 2:
+        return jsonify({"movies": []})
+    pattern = "%" + re.sub(r"([\\%_])", r"\\\1", query) + "%"
+    prefix = re.sub(r"([\\%_])", r"\\\1", query) + "%"
+    with transaction() as cur:
+        cur.execute(
+            """
+            SELECT movie_id, title, year, genre, director
+            FROM movies
+            WHERE title ILIKE %s
+            ORDER BY
+              CASE WHEN title ILIKE %s THEN 0 ELSE 1 END,
+              COALESCE(external_count, 0) DESC,
+              title
+            LIMIT 8
+            """,
+            (pattern, prefix),
+        )
+        found = []
+        for movie_id, title, year, genre, director in cur:
+            found.append(
+                dict(
+                    movie_id=movie_id,
+                    title=title,
+                    year=year,
+                    genres=[
+                        name.strip()
+                        for name in (genre or "").split("|")
+                        if name.strip()
+                    ],
+                    director=director or "",
+                )
+            )
+    return jsonify({"movies": found})
 
 
 @app.get("/api/people")

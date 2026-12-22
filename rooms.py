@@ -6,6 +6,29 @@ from flask import g, jsonify, request
 from psycopg2.extras import Json
 
 ROOM_CAPACITY = 12
+ERA_RANGES = {
+    "silent": (1870, 1926),
+    "golden": (1927, 1959),
+    "new_hollywood": (1960, 1979),
+    "80s": (1980, 1989),
+    "90s": (1990, 1999),
+    "2000s": (2000, 2009),
+    "2010s": (2010, 2019),
+    "modern": (2020, 2100),
+    "2020s": (2020, 2029),
+    "older": (1870, 1989),
+}
+ERA_IDS = set(ERA_RANGES)
+
+
+def shared_years(shared):
+    year_min, year_max = shared.get("year_min"), shared.get("year_max")
+    if year_min is not None or year_max is not None:
+        return year_min, year_max
+    ranges = [ERA_RANGES[era] for era in shared.get("eras") or [] if era in ERA_RANGES]
+    if not ranges:
+        return None, None
+    return min(low for low, _ in ranges), max(high for _, high in ranges)
 
 
 class Problem(Exception):
@@ -31,19 +54,29 @@ def validate_survey(raw):
         return values
 
     clean = {}
-    for key, max_n in [("eras", 5), ("veto_genres", 3), ("top_genres", 3)]:
+    for key, max_n in [("eras", 8), ("veto_genres", 3), ("top_genres", 3)]:
         values = items(key, max_n)
         if any(not isinstance(x, str) or not x.strip() or len(x) > 60 for x in values):
             raise Problem("Invalid selection.")
         clean[key] = list(dict.fromkeys(value.strip() for value in values))
-    if set(clean["eras"]) - {"older", "1990s", "2000s", "2010s", "2020s"}:
+    if set(clean["eras"]) - ERA_IDS:
         raise Problem("Choose a listed release period.")
+    for key in ("year_min", "year_max"):
+        value = raw.get(key)
+        if value is None:
+            clean[key] = None
+        elif type(value) is int and 1870 <= value <= 2100:
+            clean[key] = value
+        else:
+            raise Problem("Choose a release year from the catalog.")
+    if (
+        clean["year_min"] is not None
+        and clean["year_max"] is not None
+        and clean["year_min"] > clean["year_max"]
+    ):
+        raise Problem("The start year must be on or before the end year.")
     if set(clean["veto_genres"]) & set(clean["top_genres"]):
         raise Problem("A genre cannot be both required and vetoed.")
-    clean["critic"] = raw.get("critic", "balanced")
-    if clean["critic"] not in ("balanced", "easy", "tough"):
-        raise Problem("Invalid rating style.")
-    clean["english_only"] = raw.get("english_only") is True
     clean["people"] = []
     for p in items("people", 20):
         if (
@@ -64,6 +97,29 @@ def validate_survey(raw):
         ):
             raise Problem("Check your movie answers.")
         clean["anchors"].append(dict(movie_id=a["movie_id"], rating=a["rating"]))
+    clean["liked"] = []
+    seen_liked = set()
+    for film in items("liked", 20):
+        if not isinstance(film, dict) or type(film.get("movie_id")) is not int:
+            raise Problem("Choose a film from the search list.")
+        movie_id = film["movie_id"]
+        if movie_id in seen_liked:
+            continue
+        seen_liked.add(movie_id)
+        entry = {"movie_id": movie_id}
+        if isinstance(film.get("title"), str) and film["title"].strip():
+            entry["title"] = film["title"].strip()[:256]
+        if type(film.get("year")) is int:
+            entry["year"] = film["year"]
+        if isinstance(film.get("genres"), list):
+            entry["genres"] = [
+                g.strip()
+                for g in film["genres"]
+                if isinstance(g, str) and g.strip()
+            ][:8]
+        if isinstance(film.get("director"), str) and film["director"].strip():
+            entry["director"] = film["director"].strip()[:160]
+        clean["liked"].append(entry)
     clean["history"] = []
     for h in items("history", 20000):
         if (
@@ -141,7 +197,8 @@ def public(code, state):
         if info["eligible"] == 0:
             info["empty_reason"] = state.get("empty_reason")
         shared = people[0]["survey"] or {}
-        info["settings"] = {k: shared.get(k) for k in ["eras", "english_only"]}
+        year_min, year_max = shared_years(shared)
+        info["settings"] = dict(year_min=year_min, year_max=year_max)
     return jsonify(info)
 
 

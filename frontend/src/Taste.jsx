@@ -1,22 +1,16 @@
 import { useEffect, useState, useRef } from "react";
 import { api } from "./api";
 import { parseRatings } from "./ratings";
-const RATINGS = [
-  { id: "loved", label: "Loved it" },
-  { id: "liked", label: "Liked it" },
-  { id: "meh", label: "Meh" },
-  { id: "unseen", label: "Haven't seen" },
-];
 export function fresh() {
   return {
     top_genres: [],
     veto_genres: [],
-    critic: "balanced",
     people: [],
     history: [],
     anchors: [],
-    eras: [],
-    english_only: false,
+    liked: [],
+    year_min: null,
+    year_max: null,
   };
 }
 function toggle(list, item) {
@@ -230,73 +224,356 @@ function Import({ profile, change, onBusy, inRoom }) {
   );
 }
 
-export function Period({ eras, englishEras, value, change }) {
-  const supportsCountry = (id) => !englishEras || englishEras.includes(id);
-  const canFilter = eras.some(
-    (e) =>
-      (!value.eras.length || value.eras.includes(e.id)) &&
-      supportsCountry(e.id),
+function filmTitle(text) {
+  return (text || "").replace(/^(.+), (The|A|An)$/, "$2 $1");
+}
+
+function sameList(left, right) {
+  const a = left || [];
+  const b = right || [];
+  return a.length === b.length && a.every((item, i) => item === b[i]);
+}
+
+function samePeople(left, right) {
+  const a = left || [];
+  const b = right || [];
+  return (
+    a.length === b.length &&
+    a.every(
+      (person, i) => person.name === b[i]?.name && person.kind === b[i]?.kind,
+    )
   );
+}
+
+function suggestionsFrom(films, eras) {
+  const genres = new Map();
+  const directors = [];
+  let earliest = null;
+  let latest = null;
+  let seen = 0;
+  for (const film of films) {
+    for (const genre of film.genres || []) {
+      const current = genres.get(genre) || { count: 0, order: seen };
+      genres.set(genre, { count: current.count + 1, order: current.order });
+      seen += 1;
+    }
+    if (film.director && !directors.includes(film.director))
+      directors.push(film.director);
+    if (film.year) {
+      earliest = earliest == null ? film.year : Math.min(earliest, film.year);
+      latest = latest == null ? film.year : Math.max(latest, film.year);
+    }
+  }
+  const top_genres = [...genres.entries()]
+    .sort((a, b) => b[1].count - a[1].count || a[1].order - b[1].order)
+    .slice(0, 3)
+    .map(([genre]) => genre);
+  const people = directors.slice(0, 20).map((name) => ({
+    name,
+    kind: "director",
+  }));
+  let year_min = null;
+  let year_max = null;
+  let eraIds = [];
+  if (eras?.length && earliest != null) {
+    const [start, end] = [
+      eraIndex(eras, earliest, 0),
+      eraIndex(eras, latest, eras.length - 1),
+    ];
+    const any = start === 0 && end === eras.length - 1;
+    year_min = any ? null : eras[start].start;
+    year_max = any ? null : eras[end].end;
+    eraIds = any ? [] : eras.slice(start, end + 1).map((era) => era.id);
+  }
+  return { top_genres, people, year_min, year_max, eras: eraIds };
+}
+
+function applyLiked(profile, liked, eras, host) {
+  const previous = suggestionsFrom(profile.liked || [], eras);
+  const next = suggestionsFrom(liked, eras);
+  const values = { liked };
+  const genres = profile.top_genres || [];
+  if (
+    !genres.length ||
+    sameList(
+      genres.filter((genre) => !(profile.veto_genres || []).includes(genre)),
+      previous.top_genres.filter(
+        (genre) => !(profile.veto_genres || []).includes(genre),
+      ),
+    )
+  ) {
+    values.top_genres = next.top_genres.filter(
+      (genre) => !(profile.veto_genres || []).includes(genre),
+    );
+  }
+  if (!profile.people?.length || samePeople(profile.people, previous.people))
+    values.people = next.people;
+  if (
+    host &&
+    ((profile.year_min == null && profile.year_max == null) ||
+      (profile.year_min === previous.year_min &&
+        profile.year_max === previous.year_max))
+  ) {
+    values.year_min = next.year_min;
+    values.year_max = next.year_max;
+    values.eras = next.eras;
+  }
+  return values;
+}
+
+export function LikedFilms({ profile, change, eras, host }) {
+  const [query, search] = useState(""),
+    [list, results] = useState([]),
+    [msg, note] = useState(""),
+    [active, focus] = useState(0);
+  const [retry, again] = useState(0);
+  const menu = useRef(null);
+  const liked = profile?.liked || [];
+  useEffect(() => {
+    if (!list.length) return;
+    menu.current.scrollIntoView({ block: "nearest" });
+    menu.current.children[active]?.scrollIntoView({ block: "nearest" });
+  }, [list, active]);
+  useEffect(() => {
+    const controller = new AbortController();
+    const name = query.trim();
+    results([]);
+    focus(0);
+    note("");
+    if (name.length < 2) return;
+    const timer = setTimeout(async () => {
+      note("Searching…");
+      try {
+        const { movies } = await api(
+          "movies?q=" + encodeURIComponent(name),
+          undefined,
+          controller.signal,
+        );
+        if (!controller.signal.aborted) {
+          results(movies);
+          note(movies.length ? "" : "No films match that title.");
+        }
+      } catch {
+        if (!controller.signal.aborted) note("Search failed.");
+      }
+    }, 220);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [query, retry]);
+  const select = (film) => {
+    if (liked.length >= 20) {
+      note("Choose up to 20 films.");
+      return;
+    }
+    if (!liked.some((item) => item.movie_id === film.movie_id))
+      change(applyLiked(profile, [...liked, film], eras, host));
+    search("");
+  };
+  return (
+    <section className="panel">
+      <div className="section-title">
+        <h2>Films you liked</h2>
+        <small>Optional</small>
+      </div>
+      <p className="hint">
+        {host
+          ? "Search films you already like. We’ll fill genres, the release period, and directors from them. You can edit those answers below."
+          : "Search films you already like. We’ll fill genres and directors from them. You can edit those answers below."}
+      </p>
+      <div
+        className="search"
+        onBlur={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget)) search("");
+        }}
+      >
+        <label>
+          Film title
+          <input
+            placeholder="Search a film"
+            value={query}
+            autoComplete="off"
+            role="combobox"
+            aria-expanded={!!list.length}
+            aria-controls="suggested-films"
+            aria-autocomplete="list"
+            aria-activedescendant={list.length ? "film-" + active : undefined}
+            onChange={(e) => search(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") search("");
+              if (e.key === "Enter") {
+                e.preventDefault();
+                if (list[active]) select(list[active]);
+              }
+              if (list.length && ["ArrowUp", "ArrowDown"].includes(e.key)) {
+                e.preventDefault();
+                focus(
+                  (active + list.length + (e.key === "ArrowDown" ? 1 : -1)) %
+                    list.length,
+                );
+              }
+            }}
+          />
+        </label>
+        <div
+          ref={menu}
+          id="suggested-films"
+          role="listbox"
+          aria-label="Films"
+          hidden={!list.length}
+          className="menu"
+        >
+          {list.map((film, i) => (
+            <button
+              key={film.movie_id}
+              type="button"
+              role="option"
+              id={"film-" + i}
+              aria-selected={i === active}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => select(film)}
+            >
+              {filmTitle(film.title)}
+              {film.year ? " · " + film.year : ""}
+            </button>
+          ))}
+        </div>
+        {msg && (
+          <p role="status">
+            {msg}{" "}
+            {msg === "Search failed." && (
+              <button onClick={() => again((n) => n + 1)}>Retry</button>
+            )}
+          </p>
+        )}
+        <div className="line">
+          {liked.map((film) => (
+            <button
+              type="button"
+              key={film.movie_id}
+              onClick={() =>
+                change(
+                  applyLiked(
+                    profile,
+                    liked.filter((item) => item.movie_id !== film.movie_id),
+                    eras,
+                    host,
+                  ),
+                )
+              }
+            >
+              {filmTitle(film.title)} ×
+            </button>
+          ))}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function eraIndex(eras, year, fallback) {
+  const index = eras.findIndex((era) => year >= era.start && year <= era.end);
+  return index < 0 ? fallback : index;
+}
+
+function selectedEras(eras, settings) {
+  if (!eras?.length) return [0, 0];
+  if (settings?.year_min == null && settings?.year_max == null)
+    return [0, eras.length - 1];
+  return [
+    eraIndex(eras, settings.year_min ?? eras[0].start, 0),
+    eraIndex(eras, settings.year_max ?? eras[eras.length - 1].end, eras.length - 1),
+  ];
+}
+
+export function periodLabel(settings, eras) {
+  if (!eras?.length) return "Any era";
+  const [start, end] = selectedEras(eras, settings);
+  if (start === 0 && end === eras.length - 1) return "Any era";
+  return start === end
+    ? eras[start].label
+    : eras[start].label + " – " + eras[end].label;
+}
+
+function periodYears(eras, start, end) {
+  if (start === 0 && end === eras.length - 1) return "Silent Era through Modern";
+  if (start === end) return eras[start].years;
+  const left = start === 0 ? "Before 1927" : String(eras[start].start);
+  const right = end === eras.length - 1 ? "present" : String(eras[end].end);
+  return left + "–" + right;
+}
+
+export function Period({ eras, value, change }) {
+  const last = eras.length - 1;
+  const [start, end] = selectedEras(eras, value);
+  const span = Math.max(last, 1);
+  const left = (start / span) * 100;
+  const right = (end / span) * 100;
+  function setRange(nextStart, nextEnd) {
+    const from = Math.min(nextStart, nextEnd);
+    const to = Math.max(nextStart, nextEnd);
+    const any = from === 0 && to === last;
+    change({
+      eras: any ? [] : eras.slice(from, to + 1).map((era) => era.id),
+      year_min: any ? null : eras[from].start,
+      year_max: any ? null : eras[to].end,
+    });
+  }
   return (
     <section className="panel">
       <div className="section-title">
         <h2>Release period</h2>
         <small>For everyone</small>
       </div>
-      <div className="line" role="group" aria-label="Release period">
-        <button
-          aria-pressed={!value.eras.length}
-          onClick={() => change({ eras: [] })}
-        >
-          Any year
-        </button>
-        {eras.map((e) => (
-          <button
-            key={e.id}
-            disabled={
-              value.english_only &&
-              !supportsCountry(e.id) &&
-              !value.eras.includes(e.id)
-            }
-            aria-pressed={value.eras.includes(e.id)}
-            onClick={() => change({ eras: toggle(value.eras, e.id) })}
-          >
-            {e.label}
-          </button>
-        ))}
-      </div>
-      <label className="country">
+      <p className="range-value" aria-live="polite">
+        {periodLabel(value, eras)}
+      </p>
+      <p className="hint">{periodYears(eras, start, end)}</p>
+      {start === end && <p className="hint">{eras[start].description}</p>}
+      <div className="range">
+        <div className="range-track" aria-hidden="true">
+          <div
+            className="range-fill"
+            style={{ left: left + "%", width: right - left + "%" }}
+          />
+        </div>
         <input
-          type="checkbox"
-          disabled={!canFilter && !value.english_only}
-          checked={value.english_only}
-          onChange={(e) => change({ english_only: e.target.checked })}
+          type="range"
+          min={0}
+          max={last}
+          step={1}
+          value={start}
+          aria-label="Start era"
+          aria-valuemin={0}
+          aria-valuemax={last}
+          aria-valuenow={start}
+          aria-valuetext={eras[start].label}
+          onChange={(e) => setRange(Number(e.target.value), end)}
         />
-        English-speaking countries only
-      </label>
-      {!canFilter ? (
-        <p className="hint" role="status">
-          No film in this period has a matching country on file. Choose another
-          period to use this filter.
-        </p>
-      ) : value.english_only ? (
-        <p className="hint">
-          Movies with unknown country are excluded. Unavailable periods have no
-          films with a matching country on file.
-        </p>
-      ) : null}
+        <input
+          type="range"
+          min={0}
+          max={last}
+          step={1}
+          value={end}
+          aria-label="End era"
+          aria-valuemin={0}
+          aria-valuemax={last}
+          aria-valuenow={end}
+          aria-valuetext={eras[end].label}
+          onChange={(e) => setRange(start, Number(e.target.value))}
+        />
+      </div>
+      <div className="range-ends">
+        <span>{eras[0].label}</span>
+        <span>{eras[last].label}</span>
+      </div>
     </section>
   );
 }
 
-export default function Taste({
-  profile,
-  change,
-  genres,
-  anchors,
-  onBusy,
-  inRoom,
-}) {
+export default function Taste({ profile, change, genres, onBusy, inRoom }) {
   const { veto_genres: veto, top_genres: want } = profile;
   const [kind, setKind] = useState("top_genres");
   const picking = kind === "top_genres",
@@ -348,31 +625,12 @@ export default function Taste({
           edit.
         </p>
       )}
-      <div className="critic">
-        <h3>Your rating style</h3>
-        <div className="segment" role="group" aria-label="Rating style">
-          {Object.entries({
-            easy: "Easy to please",
-            balanced: "Balanced",
-            tough: "Tough critic",
-          }).map(([id, label]) => (
-            <button
-              key={id}
-              aria-pressed={profile.critic === id}
-              onClick={() => change({ critic: id })}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      </div>
       <details>
         <summary>
           People &amp; rating history <small>Optional</small>
         </summary>
         <p className="hint">
-          When an eligible film features a favorite, we include at least one
-          such film in the shortlist.
+          Only films with these actors or directors stay on the list.
         </p>
         <People values={profile.people} set={(people) => change({ people })} />
         <Import
@@ -381,39 +639,6 @@ export default function Taste({
           onBusy={onBusy}
           inRoom={inRoom}
         />
-      </details>
-      <details>
-        <summary>
-          Rate familiar films{" "}
-          <small>{profile.anchors.length || "Optional"}</small>
-        </summary>
-        <p className="hint">Films you’ve rated stay out of the shortlist.</p>
-        {anchors.map((m) => (
-          <div key={m.movie_id} className="anchor">
-            <h3>{m.title}</h3>
-            <div role="group" aria-label={m.title} className="line">
-              {RATINGS.map((r) => (
-                <button
-                  key={r.id}
-                  aria-pressed={
-                    (profile.anchors.find((a) => a.movie_id === m.movie_id)
-                      ?.rating || "unseen") === r.id
-                  }
-                  onClick={() => {
-                    const anchors = profile.anchors.filter(
-                      (a) => a.movie_id !== m.movie_id,
-                    );
-                    if (r.id !== "unseen")
-                      anchors.push({ movie_id: m.movie_id, rating: r.id });
-                    change({ anchors });
-                  }}
-                >
-                  {r.label}
-                </button>
-              ))}
-            </div>
-          </div>
-        ))}
       </details>
     </section>
   );

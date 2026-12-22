@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import { api } from "./api";
-import Taste, { fresh, Period } from "./Taste";
+import Taste, { fresh, LikedFilms, Period, periodLabel } from "./Taste";
 import Shortlist from "./Shortlist";
 
 function Invite({ code }) {
@@ -303,29 +303,27 @@ export default function Room({ code, catalog, onSaved }) {
             {!room.isHost && (
               <p className="hint">
                 Period ·{" "}
-                {catalog.eras
-                  .filter((e) => room.settings.eras?.includes(e.id))
-                  .map((e) => e.label)
-                  .join(", ") || "Any year"}
-                {room.settings.english_only
-                  ? " · English-speaking countries only"
-                  : ""}
+                {periodLabel(room.settings, catalog.eras)}
               </p>
             )}
           </section>
           <fieldset disabled={busy || reading || me.ready} className="stack">
+            <LikedFilms
+              profile={profile || fresh()}
+              change={change}
+              eras={catalog.eras}
+              host={room.isHost}
+            />
             {room.isHost && (
               <Period
                 eras={catalog.eras}
-                englishEras={catalog.english_eras}
-                value={profile}
+                value={profile || fresh()}
                 change={change}
               />
             )}
             <Taste
               inRoom
               genres={catalog.genres}
-              anchors={catalog.anchors}
               profile={profile}
               change={change}
               onBusy={importing}

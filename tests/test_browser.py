@@ -37,21 +37,25 @@ def walkthrough(base, screens=None):
         host = page(1366, 920)
         guest = page(390, 844)
         host.goto(base)
-        host.get_by_text("Release period").wait_for()
+        host.get_by_text("Host a movie night").wait_for()
         if screens:
             host.screenshot(path=screens / "home.png")
-        click(host, "Horror")
-        click(host, "Veto · 0/3")
-        expect(host.get_by_role("button", name="Horror", exact=True)).to_be_disabled()
-        click(host, "Find movies")
-        host.locator(".card").first.wait_for()
-        assert all(
-            "Horror" in meta
-            for meta in host.locator(".film .hint:first-of-type").all_inner_texts()
-        )
+        host.get_by_label("Your name").fill("Maya")
+        click(host, "Create room")
+        link = host.get_by_label("Invitation link").input_value()
+        assert link.startswith(base + "/?room=")
         if screens:
-            host.screenshot(path=screens / "list.png")
-        click(host, "Edit survey")
+            host.screenshot(path=screens / "host.png")
+        guest.goto(link)
+        guest.get_by_label("Your name").fill("Alex")
+        click(guest, "Join room")
+        guest.get_by_text("What would you watch?").wait_for()
+        if screens:
+            guest.screenshot(path=screens / "mobile.png")
+        for width in (320, 375, 390, 430, 768):
+            guest.set_viewport_size({"width": width, "height": 844})
+            assert guest.evaluate("document.documentElement.scrollWidth") == width
+        guest.set_viewport_size({"width": 390, "height": 844})
         host.get_by_text("People & rating history", exact=False).click()
         host.locator("input[type=file]").set_input_files(
             {
@@ -74,29 +78,6 @@ def walkthrough(base, screens=None):
         host.get_by_text("Kept your previous import.", exact=False).wait_for()
         expect(host.get_by_text("1 matched · 1 unmatched", exact=False)).to_be_visible()
         click(host, "Clear import")
-        click(host, "+ Add group member")
-        click(host, "Veto · 0/3")
-        click(host, "Horror")
-        click(host, "Find movies")
-        host.get_by_text("picks were vetoed", exact=False).wait_for()
-        click(host, "Remove")
-        click(host, "Host a room")
-        host.get_by_label("Your name").fill("Maya")
-        click(host, "Create room")
-        link = host.get_by_label("Invitation link").input_value()
-        assert link.startswith(base + "/?room=")
-        if screens:
-            host.screenshot(path=screens / "host.png")
-        guest.goto(link)
-        guest.get_by_label("Your name").fill("Alex")
-        click(guest, "Join room")
-        guest.get_by_text("What would you watch?").wait_for()
-        if screens:
-            guest.screenshot(path=screens / "mobile.png")
-        for width in (320, 375, 390, 430, 768):
-            guest.set_viewport_size({"width": width, "height": 844})
-            assert guest.evaluate("document.documentElement.scrollWidth") == width
-        guest.set_viewport_size({"width": 390, "height": 844})
         click(host, "Comedy")
         click(host, "Submit survey")
         # Same profile, two tabs. Once one submits, the other must show those answers.
@@ -178,7 +159,7 @@ def walkthrough(base, screens=None):
         winner = host.locator(".winner h2").inner_text()
         guest.once("dialog", lambda dlg: dlg.accept())
         click(guest, "Leave room")
-        guest.get_by_text("Release period").wait_for()
+        guest.get_by_text("Host a movie night").wait_for()
         host.get_by_text("Someone left after the pick", exact=False).wait_for()
         expect(host.locator(".winner h2")).to_have_text(winner)
         expect(host.get_by_text("Net votes +2")).to_be_visible()
