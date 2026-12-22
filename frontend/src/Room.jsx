@@ -92,9 +92,18 @@ export default function Room({ code, catalog, onSaved }) {
     [profile, draft] = useState(null),
     [busy, setBusy] = useState(false);
   const current = useRef(null),
-    pending = useRef(false);
+    pending = useRef(false),
+    uncertainSubmit = useRef(false);
   function accept(next) {
     if (next.unchanged || current.current?.version > next.version) return;
+    const submitted =
+      next.joined && next.members.some((m) => m.id === next.me && m.ready);
+    // A response can be lost even though the survey was saved. Only clear
+    // that transport error when the room confirms this viewer's submission.
+    if (uncertainSubmit.current && submitted) {
+      uncertainSubmit.current = false;
+      report("");
+    }
     if (
       current.current &&
       !current.current.joined &&
@@ -104,11 +113,12 @@ export default function Room({ code, catalog, onSaved }) {
     )
       report("");
     // A second tab in the same browser can submit on this viewer's behalf.
-    // Reflect the accepted survey while ready, and preserve local edits otherwise.
+    // Keep local edits through unrelated updates from other members.
     if (!next.joined) draft(null);
     else if (
       !current.current?.joined ||
-      next.members.some((m) => m.id === next.me && m.ready)
+      submitted ||
+      next.survey_version !== current.current.survey_version
     )
       draft(next.survey || fresh());
     if (current.current?.joined && current.current.phase !== next.phase)
@@ -153,12 +163,16 @@ export default function Room({ code, catalog, onSaved }) {
   async function send(action, values = {}) {
     if (pending.current) return;
     pending.current = true;
+    uncertainSubmit.current = false;
     setBusy(true);
     report("");
     try {
       const next = await api("rooms/" + code, {
         action,
         round: current.current?.round,
+        survey_version: ["submit", "edit"].includes(action)
+          ? room?.survey_version
+          : undefined,
         ...values,
       });
       if (next.closed || action === "leave") {
@@ -174,6 +188,7 @@ export default function Room({ code, catalog, onSaved }) {
       )
         window.scrollTo(0, 0);
     } catch (e) {
+      uncertainSubmit.current = action === "submit" && (!e.status || e.status >= 500);
       report(e.message);
       window.scrollTo(0, 0);
     } finally {

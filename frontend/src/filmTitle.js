@@ -1,6 +1,9 @@
-// MovieLens may put an alternate title after the trailing English article.
+// MovieLens may put an alternate title after a trailing article.
 export function filmTitle(text) {
-  return (text || "").replace(/^(.+?), (The|A|An)(?= \(|$)/, "$2 $1");
+  return (text || "").replace(
+    /^(.+?), (The|A|An|Les|Le|La|Los|Las|El|Il|Der|Die|Das)(?= \(|$)/,
+    "$2 $1",
+  );
 }
 
 function baseLabel(film) {

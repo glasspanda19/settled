@@ -151,6 +151,7 @@ export default function Shortlist({ result, room, send, back, busy, onSaved }) {
           {result.eligible === 0 ? (
             <p className="hint">
               No film matched every filter. These are near matches.
+              {result.empty_reason && " " + result.empty_reason}
             </p>
           ) : cards.some((m) => m.relaxed) ? (
             <p className="hint">
@@ -299,7 +300,7 @@ export default function Shortlist({ result, room, send, back, busy, onSaved }) {
             onClick={() => {
               if (!room) return;
               requestedFrom.current = result.suggestions.length;
-              send("more");
+              send("more", { shown: result.suggestions.length });
             }}
           >
             Load more results

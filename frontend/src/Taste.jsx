@@ -346,6 +346,7 @@ function suggestionsFrom(films, eras, profile) {
     if (
       !profile.skip_auto_directors &&
       film.director &&
+      !profile.dismissed_directors?.includes(film.director) &&
       !directors.includes(film.director)
     )
       directors.push(film.director);
@@ -416,6 +417,7 @@ function applyLiked(profile, liked, eras, host) {
   if (!liked.length) {
     values.skip_auto_directors = false;
     values.dismissed_actors = [];
+    values.dismissed_directors = [];
   }
   if (
     !profile.manual_tags &&
@@ -813,17 +815,26 @@ export default function Taste({ profile, change, genres }) {
           values={profile.people}
           set={(people, removed) => {
             const dismissed = new Set(profile.dismissed_actors || []);
+            const directors = new Set(profile.dismissed_directors || []);
+            if (
+              removed?.kind === "director" &&
+              profile.liked?.some((film) => film.director === removed.name)
+            )
+              directors.add(removed.name);
             if (
               removed?.kind === "actor" &&
               (removed.autofilled ||
                 sharedNames(profile.liked || [], "actors").includes(removed.name))
             )
               dismissed.add(removed.name);
-            for (const p of people)
+            for (const p of people) {
               if (p.kind === "actor") dismissed.delete(p.name);
+              if (p.kind === "director") directors.delete(p.name);
+            }
             change({
               people,
               dismissed_actors: [...dismissed].slice(-20 * 12),
+              dismissed_directors: [...directors].slice(-20),
               skip_auto_directors:
                 profile.skip_auto_directors ||
                 (profile.people.some(autoDirector) && !people.some(autoDirector)),
