@@ -110,7 +110,7 @@ Examples:
 | 4 | Era, people, Want genres, and vetoes |
 | 5 | Already-seen films as well |
 
-Each later-tier film is marked `relaxed: true` and explained as “Outside the original filters”. Strict matches stay ahead of relaxed films. Ranking inside a tier still uses group fit.
+Each later-tier film is marked `relaxed: true`. The display lists the actual unmet conditions in `relaxed_filters` without naming the viewers who set them. Strict matches stay ahead of relaxed films. Ranking inside a tier still uses group fit.
 
 ## Taste seeds
 
@@ -212,7 +212,7 @@ A blank viewer contributes that film’s movie rating. A blank survey must not p
 
 - Default page size is 10.
 - `/api/suggestions` may request 1 to 100 films.
-- A room starts at 10. **Load more results** asks for 10 more, keeps existing votes for films that remain, and stops at 100 or when the catalog is exhausted.
+- A room starts at 10. **Load more results** requests a longer ranked list and appends the first 10 films that are new to the ballot, up to 100 or until the catalog is exhausted. Existing cards and votes stay intact even if ratings change. The exact-match count reflects the start of voting. Reopening the survey clears the ballot.
 - `more` is true while the current list is shorter than the catalog and shorter than 100.
 
 ## Empty shortlist
@@ -241,7 +241,7 @@ From the selected films, suggest:
 - when two or more films are selected, tags that appear on at least two of those films
 - for the host only, the era span covering those films’ years
 
-Apply a suggestion only when that field is empty or still equal to the previous suggestion. If the viewer edits a field, later liked-film changes leave that field alone.
+Keep automatic suggestions in sync with liked films. Preserve manually selected people and respect explicit edits to Want genres, tags and the host’s release period, including empty selections and **Any era**. These edit flags only control survey autofill.
 
 Liked films are also stored on the survey, seeded as 4.0 ratings, and excluded from the strict shortlist.
 
