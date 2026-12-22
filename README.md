@@ -1,6 +1,6 @@
 # Settled
 
-Choose a movie with a group on one screen or share a room link. The host sets the release period and optional country filter. Each viewer picks genres, vetoes, and optional favorites. A frozen ridge model ranks eligible movies. Upvotes and downvotes determine which title leads.
+Host a movie night and share a room link or QR code. The host sets the release period. Each viewer can choose films, genres, vetoes, actors, directors and tags. Settled ranks exact matches first and fills remaining slots with labeled near matches. Votes determine which title leads. See [the ranking guide](docs/model.md) for scoring and filter rules.
 
 ## Review locally in a temporary database
 
@@ -17,10 +17,14 @@ python -m tests.demo
 
 Visit [localhost:5050](http://127.0.0.1:5050/). This first run has ten sample films. The demo starts an isolated local PostgreSQL cluster and ignores any database URL in the environment. Ctrl+C stops the demo and discards its data. For an existing local PostgreSQL installation, set `PGBIN` to the folder containing `initdb` and `pg_ctl` to use it instead of the pgserver binaries.
 
-1. Select **Host a room**, enter a name, and copy the link. Join in a different browser profile or a private window. Tabs in the same profile share a participant.
+1. Enter a name, select **Create room**, and copy the link. Join in a different browser profile or a private window. Tabs in the same profile share a participant.
 2. Have both people choose Comedy. Submit both surveys. Choose **Find movies** on the host.
 3. Upvote the second film on both screens. Check the total and lock it on the host. Refresh the guest view. Save a rating, unlock, or reopen the survey.
-4. Try Horror for one viewer and a Horror veto for the other. Expect an empty shortlist. Edit the conflicting answers and resubmit.
+4. Select **Reopen survey** to clear the votes. Replace Comedy with a Horror Want for one viewer and a Horror Veto for the other. Resubmit and choose **Find movies**. Expect zero exact matches and ten near matches. Check the filter notes on each film. A vetoed film can appear if there are too few alternatives.
+
+With a larger catalog, **Load more results** adds up to ten new films at a time, up to 100. Existing films and votes stay on the ballot, even after someone saves a rating and the host unlocks voting. Reopening the survey starts a new round.
+
+Try a title with its release year, such as `The Lion King (1994)`. One-character searches match exact titles only. Changing liked films preserves manual choices, including deliberately cleared Want genres and tags. Tags affect scoring when the viewer has liked films or ratings.
 
 For two phones on a trusted Wi-Fi network, use `python -m tests.demo --host 0.0.0.0`. Open the computer's LAN address on port 5050 **before** creating the room so the QR code points to a reachable address. Keep this development server off the public internet.
 
@@ -54,7 +58,7 @@ python -m playwright install chromium
 python -m pytest -q tests
 ```
 
-Run the frontend build before the browser test. To repeat the walkthrough in another browser engine, install it with Playwright and set `TEST_BROWSER=firefox` or `TEST_BROWSER=webkit` when running pytest. Set `CHROMIUM_PATH` for an installed Chromium executable. The browser test covers two independent sessions, phone widths, imports, a group conflict, separate ballots, locks, refresh and rating feedback. The API and catalog tests use disposable PostgreSQL instances.
+Run the frontend build before the browser test. To repeat the walkthrough in another browser engine, install it with Playwright and set `TEST_BROWSER=firefox` or `TEST_BROWSER=webkit` when running pytest. Set `CHROMIUM_PATH` for an installed Chromium executable. The browser test covers independent sessions, phone widths, title search, manual preferences, near matches, voting, ratings, unlocking and loading more results. The API and catalog tests use disposable PostgreSQL instances.
 
 ## Persistent local development
 

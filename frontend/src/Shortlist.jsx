@@ -1,9 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
-
-function title(text) {
-  return text.replace(/^(.+), (The|A|An)$/, "$2 $1");
-}
+import { filmLabel, filmTitle as title, identifyReleases } from "./filmTitle";
 
 function LogRating({ movie, onSaved }) {
   const [stars, rate] = useState(4),
@@ -49,7 +46,7 @@ function LogRating({ movie, onSaved }) {
   return (
     <div className="panel winner">
       <p className="eyebrow">Tonight’s pick</p>
-      <h2>{title(movie.title)}</h2>
+      <h2>{filmLabel(movie)}</h2>
       <p>After you watch, save a rating for this browser.</p>
       {saved === undefined ? (
         <div className="line">
@@ -94,7 +91,7 @@ function LogRating({ movie, onSaved }) {
         <span role="status">
           {message ||
             (saved !== null &&
-              "Saved " + saved + "★ for " + title(movie.title) + ".")}
+              "Saved " + saved + "★ for " + filmLabel(movie) + ".")}
         </span>
       )}
     </div>
@@ -110,13 +107,27 @@ export default function Shortlist({ result, room, send, back, busy, onSaved }) {
     room
       ? room.totals[id]
       : Object.values(votes).reduce((sum, m) => sum + (m[id] || 0), 0);
-  const cards = [...result.suggestions].sort(
+  const cards = identifyReleases(result.suggestions).sort(
     (a, b) => total(b.movie_id) - total(a.movie_id),
   );
   const locked = room ? room.locked : lock;
   const selected = cards.find((m) => m.movie_id === locked);
   const canEdit = !room || room.isHost;
   const localGroup = !room && cards[0]?.members.length > 1;
+  const requestedFrom = useRef(null);
+  const list = useRef(null);
+  useEffect(() => {
+    if (busy || requestedFrom.current == null) return;
+    // Only move the viewer who requested more. Votes can change the display
+    // order, so locate the appended film by ID after the cards render.
+    const first = result.suggestions[requestedFrom.current];
+    requestedFrom.current = null;
+    if (!first) return;
+    const index = cards.findIndex((m) => m.movie_id === first.movie_id);
+    const card = list.current?.children[index];
+    card?.focus({ preventScroll: true });
+    card?.scrollIntoView({ block: "start" });
+  }, [busy, result.suggestions, cards]);
   function vote(movie_id, value) {
     const next = my[movie_id] === value ? 0 : value;
     if (room) send("vote", { movie_id, vote: next });
@@ -134,13 +145,31 @@ export default function Shortlist({ result, room, send, back, busy, onSaved }) {
             {`Showing ${cards.length} ${
               cards.length === 1 ? "film" : "films"
             }${
-              result.eligible ? ` · ${result.eligible} matched every filter` : ""
-            }. Votes decide the order. Group fit breaks ties.`}
+              result.eligible ? ` · ${result.eligible} matched every filter when voting began` : ""
+            }. Votes decide the order. Ties keep the shortlist order.`}
           </p>
-          {cards.some((m) => m.relaxed) && (
+          {result.eligible === 0 ? (
+            <p className="hint">
+              No film matched every filter. These are near matches.
+              {result.empty_reason && " " + result.empty_reason}
+            </p>
+          ) : cards.some((m) => m.relaxed) ? (
             <p className="hint">
               Some titles fall outside the original filters so the list can stay
               full.
+            </p>
+          ) : null}
+          {!locked && room?.matches_without_directors > 0 && (
+            <p className="hint">
+              <strong>
+                {room.matches_without_directors}{" "}
+                {room.matches_without_directors === 1 ? "film" : "films"} would
+                match without your auto-filled director filter.
+              </strong>{" "}
+              {room.isHost
+                ? "Reopen the survey"
+                : "Ask the host to reopen the survey"}
+              , then select “Clear auto-filled directors” under Films you liked.
             </p>
           )}
         </div>
@@ -191,7 +220,7 @@ export default function Shortlist({ result, room, send, back, busy, onSaved }) {
                   : pick(cards[0].movie_id)
               }
             >
-              Lock in {title(cards[0].title)}
+              Lock in {filmLabel(cards[0])}
             </button>
           )}
         </div>
@@ -201,15 +230,21 @@ export default function Shortlist({ result, room, send, back, busy, onSaved }) {
           Cast your votes. The host can lock in the leading film.
         </p>
       )}
-      <ol className="cards">
+      <ol className="cards" ref={list}>
         {cards.map((m, i) => {
           const id = m.movie_id;
+          const reasons = m.explanation.split(" • ").slice(1);
+          if (m.relaxed_filters?.length)
+            reasons[0] = "Near match · " + m.relaxed_filters.join(", ");
           return (
-            <li key={id} className="panel card">
+            <li key={id} className="panel card" tabIndex={-1}>
               <div className="number">{String(i + 1).padStart(2, "0")}</div>
               <div className="film">
                 <h3>{title(m.title)}</h3>
-                <p className="hint">{[m.year, ...m.genres].join(" · ")}</p>
+                <p className="hint">
+                  {[m.year, ...m.genres].join(" · ")}
+                  {m.ambiguous_title && " · #" + id}
+                </p>
                 {m.members.length > 1 && (
                   <div className="line estimates">
                     {m.members.map((p) => (
@@ -219,11 +254,7 @@ export default function Shortlist({ result, room, send, back, busy, onSaved }) {
                     ))}
                   </div>
                 )}
-                {m.explanation.includes(" • ") && (
-                  <p className="reason">
-                    {m.explanation.split(" • ").slice(1).join(" / ")}
-                  </p>
-                )}
+                {reasons.length > 0 && <p className="reason">{reasons.join(" / ")}</p>}
                 {m.members.length > 1 && (
                   <p className="hint">
                     Average {m.group_average.toFixed(2)} · Lowest{" "}
@@ -233,7 +264,7 @@ export default function Shortlist({ result, room, send, back, busy, onSaved }) {
                 <div
                   className="line"
                   role="group"
-                  aria-label={"Vote for " + title(m.title)}
+                  aria-label={"Vote for " + filmLabel(m)}
                 >
                   {!locked &&
                     [1, -1].map((x) => (
@@ -264,7 +295,14 @@ export default function Shortlist({ result, room, send, back, busy, onSaved }) {
       </ol>
       {result.more && !locked && (
         <div className="line load-more">
-          <button disabled={busy} onClick={() => (room ? send("more") : null)}>
+          <button
+            disabled={busy}
+            onClick={() => {
+              if (!room) return;
+              requestedFrom.current = result.suggestions.length;
+              send("more", { shown: result.suggestions.length });
+            }}
+          >
             Load more results
           </button>
         </div>

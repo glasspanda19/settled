@@ -1,5 +1,7 @@
 import { useEffect, useState, useRef } from "react";
 import { api } from "./api";
+import { filmLabel, identifyReleases } from "./filmTitle";
+
 export function fresh() {
   return {
     top_genres: [],
@@ -59,12 +61,17 @@ function People({ values, set }) {
     };
   }, [query, retry]);
   const select = (p) => {
-    if (values.length >= 20) {
+    const existing = values.find((i) => i.name === p.name && i.kind === p.kind);
+    if (existing) {
+      // Explicitly choosing a suggested person makes that choice manual.
+      if (existing.autofilled)
+        set(values.map((item) => (item === existing ? p : item)));
+    } else if (values.length >= 20) {
       note("Choose up to 20 favorites.");
       return;
-    }
-    if (!values.some((i) => i.name === p.name && i.kind === p.kind))
+    } else {
       set([...values, p]);
+    }
     search("");
   };
   return (
@@ -137,7 +144,7 @@ function People({ values, set }) {
           <button
             type="button"
             key={p.kind + p.name}
-            onClick={() => set(values.filter((x) => x !== p))}
+            onClick={() => set(values.filter((x) => x !== p), p)}
           >
             {p.name} · {p.kind} ×
           </button>
@@ -188,11 +195,15 @@ function Tags({ values, set }) {
     };
   }, [query, retry]);
   const select = (tag) => {
-    if (values.length >= 20) {
+    if (values.includes(tag)) {
+      // Selecting an existing suggestion also confirms the current choices.
+      set(values);
+    } else if (values.length >= 20) {
       note("Choose up to 20 tags.");
       return;
+    } else {
+      set([...values, tag]);
     }
-    if (!values.includes(tag)) set([...values, tag]);
     search("");
   };
   return (
@@ -275,10 +286,6 @@ function Tags({ values, set }) {
   );
 }
 
-function filmTitle(text) {
-  return (text || "").replace(/^(.+), (The|A|An)$/, "$2 $1");
-}
-
 function sameList(left, right) {
   const a = left || [];
   const b = right || [];
@@ -291,7 +298,10 @@ function samePeople(left, right) {
   return (
     a.length === b.length &&
     a.every(
-      (person, i) => person.name === b[i]?.name && person.kind === b[i]?.kind,
+      (person, i) =>
+        person.name === b[i]?.name &&
+        person.kind === b[i]?.kind &&
+        person.autofilled === b[i]?.autofilled,
     )
   );
 }
@@ -315,7 +325,13 @@ function sharedNames(films, key) {
     .map(([name]) => name);
 }
 
-function suggestionsFrom(films, eras) {
+function suggestedActors(films, profile) {
+  return sharedNames(films, "actors").filter(
+    (name) => !profile.dismissed_actors?.includes(name),
+  );
+}
+
+function suggestionsFrom(films, eras, profile) {
   const genres = new Map();
   const directors = [];
   let earliest = null;
@@ -327,7 +343,12 @@ function suggestionsFrom(films, eras) {
       genres.set(genre, { count: current.count + 1, order: current.order });
       seen += 1;
     }
-    if (film.director && !directors.includes(film.director))
+    if (
+      !profile.skip_auto_directors &&
+      film.director &&
+      !profile.dismissed_directors?.includes(film.director) &&
+      !directors.includes(film.director)
+    )
       directors.push(film.director);
     if (film.year) {
       earliest = earliest == null ? film.year : Math.min(earliest, film.year);
@@ -341,11 +362,12 @@ function suggestionsFrom(films, eras) {
   const people = directors.slice(0, 20).map((name) => ({
     name,
     kind: "director",
+    autofilled: true,
   }));
-  for (const name of sharedNames(films, "actors")) {
+  for (const name of suggestedActors(films, profile)) {
     if (people.length >= 20) break;
     if (!people.some((person) => person.name === name && person.kind === "actor"))
-      people.push({ name, kind: "actor" });
+      people.push({ name, kind: "actor", autofilled: true });
   }
   const tags = sharedNames(films, "tags").slice(0, 20);
   let year_min = null;
@@ -364,30 +386,47 @@ function suggestionsFrom(films, eras) {
   return { top_genres, people, tags, year_min, year_max, eras: eraIds };
 }
 
+function autoDirector(person) {
+  return person.kind === "director" && person.autofilled === true;
+}
+
 function applyLiked(profile, liked, eras, host) {
-  const previous = suggestionsFrom(profile.liked || [], eras);
-  const next = suggestionsFrom(liked, eras);
-  const values = { liked };
+  const previous = suggestionsFrom(profile.liked || [], eras, profile);
+  const next = suggestionsFrom(liked, eras, profile);
+  const values = { liked: identifyReleases(liked) };
   const genres = profile.top_genres || [];
+  const allowed = (genre) => !(profile.veto_genres || []).includes(genre);
   if (
-    !genres.length ||
-    sameList(
-      genres.filter((genre) => !(profile.veto_genres || []).includes(genre)),
-      previous.top_genres.filter(
-        (genre) => !(profile.veto_genres || []).includes(genre),
-      ),
-    )
+    !profile.manual_genres &&
+    (!genres.length ||
+      sameList(genres.filter(allowed), previous.top_genres.filter(allowed)))
   ) {
-    values.top_genres = next.top_genres.filter(
-      (genre) => !(profile.veto_genres || []).includes(genre),
+    values.top_genres = next.top_genres.filter(allowed);
+  }
+  if (!profile.people?.length || samePeople(profile.people, previous.people)) {
+    values.people = next.people;
+  } else {
+    // A manual choice can have the same name as a shared credit. Only
+    // discard suggestions that lost their source when the liked films changed.
+    values.people = profile.people.filter(
+      (p) =>
+        !p.autofilled ||
+        next.people.some((q) => q.kind === p.kind && q.name === p.name),
     );
   }
-  if (!profile.people?.length || samePeople(profile.people, previous.people))
-    values.people = next.people;
-  if (!profile.tags?.length || sameList(profile.tags, previous.tags))
+  if (!liked.length) {
+    values.skip_auto_directors = false;
+    values.dismissed_actors = [];
+    values.dismissed_directors = [];
+  }
+  if (
+    !profile.manual_tags &&
+    (!profile.tags?.length || sameList(profile.tags, previous.tags))
+  )
     values.tags = next.tags;
   if (
     host &&
+    !profile.manual_period &&
     ((profile.year_min == null && profile.year_max == null) ||
       (profile.year_min === previous.year_min &&
         profile.year_max === previous.year_max))
@@ -406,7 +445,11 @@ export function LikedFilms({ profile, change, eras, host }) {
     [active, focus] = useState(0);
   const [retry, again] = useState(0);
   const menu = useRef(null);
+  const clearDirectors = useRef(null);
   const liked = profile?.liked || [];
+  const actors = suggestedActors(liked, profile);
+  const tags = sharedNames(liked, "tags");
+  const directors = (profile.people || []).filter(autoDirector).map((p) => p.name);
   useEffect(() => {
     if (!list.length) return;
     menu.current.scrollIntoView({ block: "nearest" });
@@ -418,7 +461,7 @@ export function LikedFilms({ profile, change, eras, host }) {
     results([]);
     focus(0);
     note("");
-    if (name.length < 2) return;
+    if (!name) return;
     const timer = setTimeout(async () => {
       note("Searching…");
       try {
@@ -428,7 +471,7 @@ export function LikedFilms({ profile, change, eras, host }) {
           controller.signal,
         );
         if (!controller.signal.aborted) {
-          results(movies);
+          results(identifyReleases(movies));
           note(movies.length ? "" : "No films match that title.");
         }
       } catch {
@@ -445,8 +488,13 @@ export function LikedFilms({ profile, change, eras, host }) {
       note("Choose up to 20 films.");
       return;
     }
-    if (!liked.some((item) => item.movie_id === film.movie_id))
+    if (!liked.some((item) => item.movie_id === film.movie_id)) {
       change(applyLiked(profile, [...liked, film], eras, host));
+      // Keep the new filter visible above the sticky submit bar on phones.
+      requestAnimationFrame(() =>
+        clearDirectors.current?.scrollIntoView({ block: "nearest" }),
+      );
+    }
     search("");
   };
   return (
@@ -457,8 +505,8 @@ export function LikedFilms({ profile, change, eras, host }) {
       </div>
       <p className="hint">
         {host
-          ? "Search films you already like. We’ll fill genres, the release period, and directors from them. Two or more films also fill shared actors and tags. You can edit those answers below."
-          : "Search films you already like. We’ll fill genres and directors from them. Two or more films also fill shared actors and tags. You can edit those answers below."}
+          ? "Pick films to suggest genres, a release period and directors. Two or more films can also suggest shared actors and tags."
+          : "Pick films to suggest genres and directors. Two or more films can also suggest shared actors and tags."}
       </p>
       <div
         className="search"
@@ -512,8 +560,7 @@ export function LikedFilms({ profile, change, eras, host }) {
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => select(film)}
             >
-              {filmTitle(film.title)}
-              {film.year ? " · " + film.year : ""}
+              {filmLabel(film)}
             </button>
           ))}
         </div>
@@ -525,18 +572,11 @@ export function LikedFilms({ profile, change, eras, host }) {
             )}
           </p>
         )}
-        {sharedNames(liked, "actors").length ||
-        sharedNames(liked, "tags").length ? (
+        {actors.length || tags.length ? (
           <p className="hint">
-            {`Shared from these films${
-              sharedNames(liked, "actors").length
-                ? " · actors " + sharedNames(liked, "actors").join(", ")
-                : ""
-            }${
-              sharedNames(liked, "tags").length
-                ? " · tags " + sharedNames(liked, "tags").join(", ")
-                : ""
-            }.`}
+            Shared from these films
+            {actors.length ? " · actors " + actors.join(", ") : ""}
+            {tags.length ? " · tags " + tags.join(", ") : ""}.
           </p>
         ) : null}
         <div className="line">
@@ -555,11 +595,40 @@ export function LikedFilms({ profile, change, eras, host }) {
                 )
               }
             >
-              {filmTitle(film.title)} ×
+              {filmLabel(film)} ×
             </button>
           ))}
         </div>
       </div>
+      {directors.length > 0 && (
+        <div className="line director-filter">
+          <span className="hint">
+            {directors.length !== profile.people.length
+              ? "Clear these directors to keep only your other picks"
+              : directors.length === 1
+                ? "Exact matches must have this director"
+                : "Exact matches must have one of these directors"}{" "}
+            · <strong>{directors.join(", ")}</strong>
+          </span>
+          <button
+            ref={clearDirectors}
+            type="button"
+            onClick={() =>
+              change({
+                people: profile.people.filter((p) => !autoDirector(p)),
+                skip_auto_directors: true,
+              })
+            }
+          >
+            Clear auto-filled directors
+          </button>
+        </div>
+      )}
+      {profile.skip_auto_directors && liked.length > 0 && (
+        <p role="status" className="hint">
+          Director autofill is off. Your liked films still influence ranking.
+        </p>
+      )}
     </section>
   );
 }
@@ -599,14 +668,20 @@ function periodYears(eras, start, end) {
 export function Period({ eras, value, change }) {
   const last = eras.length - 1;
   const [start, end] = selectedEras(eras, value);
+  // Keep the same physical thumb under the pointer as it crosses its peer.
+  // The submitted bounds and visible range always stay in chronological order.
+  const [crossed, setCrossed] = useState(false);
+  const [first, second] = crossed ? [end, start] : [start, end];
   const span = Math.max(last, 1);
   const left = (start / span) * 100;
   const right = (end / span) * 100;
   function setRange(nextStart, nextEnd) {
+    setCrossed(nextStart > nextEnd);
     const from = Math.min(nextStart, nextEnd);
     const to = Math.max(nextStart, nextEnd);
     const any = from === 0 && to === last;
     change({
+      manual_period: true,
       eras: any ? [] : eras.slice(from, to + 1).map((era) => era.id),
       year_min: any ? null : eras[from].start,
       year_max: any ? null : eras[to].end,
@@ -623,7 +698,12 @@ export function Period({ eras, value, change }) {
       </p>
       <p className="hint">{periodYears(eras, start, end)}</p>
       {start === end && <p className="hint">{eras[start].description}</p>}
-      <div className="range">
+      <div
+        className="range"
+        onPointerUp={() => setCrossed(false)}
+        onPointerCancel={() => setCrossed(false)}
+        onBlur={() => setCrossed(false)}
+      >
         <div className="range-track" aria-hidden="true">
           <div
             className="range-fill"
@@ -635,26 +715,26 @@ export function Period({ eras, value, change }) {
           min={0}
           max={last}
           step={1}
-          value={start}
-          aria-label="Start era"
+          value={first}
+          aria-label={crossed ? "End era" : "Start era"}
           aria-valuemin={0}
           aria-valuemax={last}
-          aria-valuenow={start}
-          aria-valuetext={eras[start].label}
-          onChange={(e) => setRange(Number(e.target.value), end)}
+          aria-valuenow={first}
+          aria-valuetext={eras[first].label}
+          onChange={(e) => setRange(Number(e.target.value), second)}
         />
         <input
           type="range"
           min={0}
           max={last}
           step={1}
-          value={end}
-          aria-label="End era"
+          value={second}
+          aria-label={crossed ? "Start era" : "End era"}
           aria-valuemin={0}
           aria-valuemax={last}
-          aria-valuenow={end}
-          aria-valuetext={eras[end].label}
-          onChange={(e) => setRange(start, Number(e.target.value))}
+          aria-valuenow={second}
+          aria-valuetext={eras[second].label}
+          onChange={(e) => setRange(first, Number(e.target.value))}
         />
       </div>
       <div className="range-ends">
@@ -688,8 +768,8 @@ export default function Taste({ profile, change, genres }) {
       </div>
       <p className="hint">
         {picking
-          ? "Each film must match at least one of your picks. Leave blank for any genre."
-          : "These genres are off the list for everyone."}
+          ? "Exact matches include at least one of your picks. Leave blank for any genre."
+          : "Exact matches exclude these genres for everyone. If there are too few options, a near match may include a vetoed genre."}
       </p>
       <div
         className={"chips " + (picking ? "" : "veto")}
@@ -704,7 +784,13 @@ export default function Taste({ profile, change, genres }) {
             disabled={
               other.includes(g) || (current.length >= 3 && !current.includes(g))
             }
-            onClick={() => change({ [kind]: toggle(current, g) })}
+            onClick={() =>
+              change(
+                picking
+                  ? { top_genres: toggle(current, g), manual_genres: true }
+                  : { veto_genres: toggle(current, g) },
+              )
+            }
           >
             {current.includes(g) ? (picking ? "✓ " : "− ") : ""}
             {g}
@@ -722,13 +808,42 @@ export default function Taste({ profile, change, genres }) {
           People &amp; tags <small>Optional</small>
         </summary>
         <p className="hint">
-          Only films with these actors or directors stay on the list. Tags
-          steer ranking without hiding other films.
+          Exact matches include at least one of your selected actors or
+          directors. Tags help rank films when you have liked films or ratings.
         </p>
-        <People values={profile.people} set={(people) => change({ people })} />
+        <People
+          values={profile.people}
+          set={(people, removed) => {
+            const dismissed = new Set(profile.dismissed_actors || []);
+            const directors = new Set(profile.dismissed_directors || []);
+            if (
+              removed?.kind === "director" &&
+              profile.liked?.some((film) => film.director === removed.name)
+            )
+              directors.add(removed.name);
+            if (
+              removed?.kind === "actor" &&
+              (removed.autofilled ||
+                sharedNames(profile.liked || [], "actors").includes(removed.name))
+            )
+              dismissed.add(removed.name);
+            for (const p of people) {
+              if (p.kind === "actor") dismissed.delete(p.name);
+              if (p.kind === "director") directors.delete(p.name);
+            }
+            change({
+              people,
+              dismissed_actors: [...dismissed].slice(-20 * 12),
+              dismissed_directors: [...directors].slice(-20),
+              skip_auto_directors:
+                profile.skip_auto_directors ||
+                (profile.people.some(autoDirector) && !people.some(autoDirector)),
+            });
+          }}
+        />
         <Tags
           values={profile.tags || []}
-          set={(tags) => change({ tags })}
+          set={(tags) => change({ tags, manual_tags: true })}
         />
       </details>
     </section>

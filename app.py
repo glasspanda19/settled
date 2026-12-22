@@ -11,6 +11,7 @@ import secrets
 import time
 import unicodedata
 from contextlib import closing, contextmanager
+from itertools import islice
 from pathlib import Path
 
 import psycopg2
@@ -853,6 +854,35 @@ def rank_movies(cur, ids, people, surveys, by_id, genre_map, primary, limit, rel
     return [item[4] for item in ranked]
 
 
+def director_options(pool, by_id, people, settings):
+    """Count strict matches restored by clearing just one viewer's auto directors."""
+    picks = {
+        p["id"]: p["survey"]["people"] for p in people if p["survey"].get("people")
+    }
+    # A viewer's people picks are alternatives. Removing only some of them
+    # cannot open up the list if an actor or manual pick would still remain.
+    counts = {
+        key: 0
+        for key, names in picks.items()
+        if all(p.get("autofilled") and p["kind"] == "director" for p in names)
+    }
+    if not counts:
+        return {}
+    # Tier 2 already satisfies seen, veto and genre rules. Check the original
+    # period and count only films blocked by exactly one person's filter.
+    for mid in pool:
+        film = by_id[mid]
+        if not year_allowed(film["year"], settings):
+            continue
+        blocked = (
+            key for key, names in picks.items() if not film_matches_people(film, names)
+        )
+        first = next(blocked, None)
+        if first in counts and next(blocked, None) is None:
+            counts[first] += 1
+    return counts
+
+
 def recommend(cur, people, settings, limit=SHORTLIST_PAGE):
     if type(limit) is not int:
         limit = SHORTLIST_PAGE
@@ -915,11 +945,33 @@ def recommend(cur, people, settings, limit=SHORTLIST_PAGE):
             "more": False,
             "empty_reason": empty_reason(by_id, genre_map, surveys, settings, seen),
         }
-    return {
+    # Describe only actual mismatches on the displayed films. No viewer
+    # identities or individual survey answers are needed here.
+    for movie in suggestions:
+        if not movie["relaxed"]:
+            continue
+        mid = movie["movie_id"]
+        genres = genre_map.get(mid, set())
+        missed = []
+        if vetoed_genres(genres, surveys):
+            missed.append("vetoed genre")
+        if mid in seen:
+            missed.append("already seen")
+        if not year_allowed(movie["year"], settings):
+            missed.append("release period")
+        if not wanted_genres(genres, surveys):
+            missed.append("wanted genre")
+        if not eligible_people(by_id[mid], surveys):
+            missed.append("actor or director")
+        movie["relaxed_filters"] = missed
+    result = {
         "suggestions": suggestions,
         "eligible": eligible,
         "more": len(suggestions) < len(by_id) and limit < SHORTLIST_MAX,
     }
+    if not eligible and "id" in people[0]:
+        result["director_options"] = director_options(tiers[2], by_id, people, settings)
+    return result
 
 
 @app.post("/api/suggestions")
@@ -958,29 +1010,101 @@ def suggestions():
 register_rooms(app, transaction, payload, recommend, guest_id)
 
 
+# Treat common separators as spaces without changing stored titles or
+# interpreting literal SQL pattern characters as wildcards.
+TITLE_SEPARATORS = "·•‐‑‒–—−:-"
+TITLE_SPACES = str.maketrans(dict.fromkeys(TITLE_SEPARATORS, " "))
+TITLE_PUNCTUATION = "’‘ʼ＇（）"
+TITLE_ASCII = "''''()"
+TITLE_TRANSLATION = str.maketrans(TITLE_PUNCTUATION, TITLE_ASCII)
+LATIN_MARKS = "([A-Za-z])[\u0300-\u036f]+"
+
+
+def movie_matches(cur, query, year=None):
+    query = " ".join(query.translate(TITLE_SPACES).split())
+    if not query:
+        return []
+    single = len(query) == 1
+    if not single:
+        query = re.sub(LATIN_MARKS, r"\1", unicodedata.normalize("NFD", query))
+    # MovieLens stores "Matrix, The". Match the display order during typing,
+    # and rank the full title ahead of popular sequels before applying LIMIT.
+    literal = re.sub(r"([\\%_])", r"\\\1", query)
+    alternate_prefixes = []
+    exact = [literal]
+    article = re.fullmatch(
+        r"(the|an|a|les|le|la|los|las|el|il|der|die|das) (.+)", literal, re.IGNORECASE
+    )
+    if article:
+        word, rest = article.groups()
+        # Parentheses can be part of the title before the article, or an
+        # alternate title after it. Also handle partially typed parentheses.
+        exact.append(f"{rest}, {word}")
+        alternate_prefixes = [f"{rest}%, {word}", f"{rest}%, {word} (%"]
+        # Bound the number of patterns for pasted text with many parentheses.
+        for match in islice(re.finditer(r" \(", rest), 5):
+            i = match.start()
+            stored = f"{rest[:i]}, {word}{rest[i:]}"
+            exact.append(stored)
+            alternate_prefixes.append(stored + "%")
+    elif not single:
+        exact.extend(f"{literal}, {word}" for word in ("The", "A", "An"))
+    contains = exact if single else [f"%{literal}%", *alternate_prefixes]
+    # Most titles contain ordinary spaces. Only normalize repeated whitespace
+    # and runs containing a separator, tab or non-breaking space.
+    spaces = f"[ ]*[\t\u00a0{TITLE_SEPARATORS}][ \t\u00a0{TITLE_SEPARATORS}]*|  +"
+    cur.execute(
+        """
+        SELECT movie_id, title, year, genre, director, actors, tags,
+               lookup ILIKE ANY (%s) AS exact_title
+        FROM (
+            SELECT movies.*, btrim(regexp_replace(
+                CASE WHEN octet_length(title) = length(title) THEN title
+                     WHEN %s THEN translate(title, %s, %s)
+                     ELSE regexp_replace(normalize(translate(title, %s, %s), NFD),
+                                         %s, %s, 'g') END,
+                %s, ' ', 'g')) AS lookup
+            FROM movies WHERE (%s IS NULL OR year = %s)
+                         AND (NOT %s OR length(title) = 1)
+        ) AS catalog
+        WHERE lookup ILIKE ANY (%s)
+        ORDER BY exact_title DESC, lookup ILIKE ANY (%s) DESC,
+          COALESCE(external_count, 0) DESC,
+          length(title), title, movie_id
+        LIMIT 20
+        """,
+        (
+            exact, single, TITLE_PUNCTUATION, TITLE_ASCII,
+            TITLE_PUNCTUATION, TITLE_ASCII, LATIN_MARKS, r"\1",
+            spaces, year, year, single, contains, [f"{literal}%", *alternate_prefixes],
+        ),
+    )
+    return cur.fetchall()
+
+
 @app.get("/api/movies")
 def movies():
-    query = request.args.get("q", "").strip()
-    if len(query) < 2:
+    query = " ".join(request.args.get("q", "").translate(TITLE_TRANSLATION).split())
+    if not query:
         return jsonify({"movies": []})
-    pattern = "%" + re.sub(r"([\\%_])", r"\\\1", query) + "%"
-    prefix = re.sub(r"([\\%_])", r"\\\1", query) + "%"
+    # Parentheses specify a year. A bare number can also belong to the
+    # title, including titles with an alias such as Godzilla 2000.
+    dated = re.fullmatch(r"(.+?)(?: *\( *(\d{4}) *\)| (\d{4}))", query)
     with transaction() as cur:
-        cur.execute(
-            """
-            SELECT movie_id, title, year, genre, director, actors, tags
-            FROM movies
-            WHERE title ILIKE %s
-            ORDER BY
-              CASE WHEN title ILIKE %s THEN 0 ELSE 1 END,
-              COALESCE(external_count, 0) DESC,
-              title
-            LIMIT 8
-            """,
-            (pattern, prefix),
-        )
+        if dated and dated[2]:
+            rows = movie_matches(cur, dated[1], int(dated[2]))
+        else:
+            rows = movie_matches(cur, query)
+            if dated and not any(
+                row[-1] or title_key(query) in title_keys(row[1]) for row in rows
+            ):
+                rows = movie_matches(cur, dated[1], int(dated[3])) or rows
         found = []
-        for movie_id, title, year, genre, director, actors, tags in cur:
+        for movie_id, title, year, genre, director, actors, tags, exact_title in rows:
+            # Keep the usual eight suggestions, plus exact namesakes such as
+            # distinct releases of The Box that would otherwise be hidden.
+            if len(found) >= 8 and not exact_title:
+                break
             found.append(
                 dict(
                     movie_id=movie_id,

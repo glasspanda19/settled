@@ -369,6 +369,15 @@ input:not([type="checkbox"]):not([type="range"]) {
 .search .line:not(:empty) {
   margin-top: 10px;
 }
+.director-filter {
+  justify-content: space-between;
+}
+.director-filter .hint {
+  margin: 0;
+}
+.director-filter button {
+  scroll-margin-bottom: 140px;
+}
 .import [role="status"] {
   margin-top: 10px;
 }
