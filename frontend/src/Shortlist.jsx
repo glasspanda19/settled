@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
-import { filmTitle as title } from "./filmTitle";
+import { filmLabel, filmTitle as title } from "./filmTitle";
 
 function LogRating({ movie, onSaved }) {
   const [stars, rate] = useState(4),
@@ -46,7 +46,7 @@ function LogRating({ movie, onSaved }) {
   return (
     <div className="panel winner">
       <p className="eyebrow">Tonight’s pick</p>
-      <h2>{title(movie.title)}</h2>
+      <h2>{filmLabel(movie)}</h2>
       <p>After you watch, save a rating for this browser.</p>
       {saved === undefined ? (
         <div className="line">
@@ -91,7 +91,7 @@ function LogRating({ movie, onSaved }) {
         <span role="status">
           {message ||
             (saved !== null &&
-              "Saved " + saved + "★ for " + title(movie.title) + ".")}
+              "Saved " + saved + "★ for " + filmLabel(movie) + ".")}
         </span>
       )}
     </div>
@@ -131,8 +131,8 @@ export default function Shortlist({ result, room, send, back, busy, onSaved }) {
             {`Showing ${cards.length} ${
               cards.length === 1 ? "film" : "films"
             }${
-              result.eligible ? ` · ${result.eligible} matched every filter` : ""
-            }. Votes decide the order. Group fit breaks ties.`}
+              result.eligible ? ` · ${result.eligible} matched every filter when voting began` : ""
+            }. Votes decide the order. Ties keep the shortlist order.`}
           </p>
           {result.eligible === 0 ? (
             <p className="hint">
@@ -205,7 +205,7 @@ export default function Shortlist({ result, room, send, back, busy, onSaved }) {
                   : pick(cards[0].movie_id)
               }
             >
-              Lock in {title(cards[0].title)}
+              Lock in {filmLabel(cards[0])}
             </button>
           )}
         </div>
@@ -218,6 +218,9 @@ export default function Shortlist({ result, room, send, back, busy, onSaved }) {
       <ol className="cards">
         {cards.map((m, i) => {
           const id = m.movie_id;
+          const reasons = m.explanation.split(" • ").slice(1);
+          if (m.relaxed_filters?.length)
+            reasons[0] = "Near match · " + m.relaxed_filters.join(", ");
           return (
             <li key={id} className="panel card">
               <div className="number">{String(i + 1).padStart(2, "0")}</div>
@@ -233,11 +236,7 @@ export default function Shortlist({ result, room, send, back, busy, onSaved }) {
                     ))}
                   </div>
                 )}
-                {m.explanation.includes(" • ") && (
-                  <p className="reason">
-                    {m.explanation.split(" • ").slice(1).join(" / ")}
-                  </p>
-                )}
+                {reasons.length > 0 && <p className="reason">{reasons.join(" / ")}</p>}
                 {m.members.length > 1 && (
                   <p className="hint">
                     Average {m.group_average.toFixed(2)} · Lowest{" "}
@@ -247,7 +246,7 @@ export default function Shortlist({ result, room, send, back, busy, onSaved }) {
                 <div
                   className="line"
                   role="group"
-                  aria-label={"Vote for " + title(m.title)}
+                  aria-label={"Vote for " + filmLabel(m)}
                 >
                   {!locked &&
                     [1, -1].map((x) => (

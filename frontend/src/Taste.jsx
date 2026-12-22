@@ -1,6 +1,6 @@
 import { useEffect, useState, useRef } from "react";
 import { api } from "./api";
-import { filmTitle } from "./filmTitle";
+import { filmLabel } from "./filmTitle";
 
 export function fresh() {
   return {
@@ -195,11 +195,15 @@ function Tags({ values, set }) {
     };
   }, [query, retry]);
   const select = (tag) => {
-    if (values.length >= 20) {
+    if (values.includes(tag)) {
+      // Selecting an existing suggestion also confirms the current choices.
+      set(values);
+    } else if (values.length >= 20) {
       note("Choose up to 20 tags.");
       return;
+    } else {
+      set([...values, tag]);
     }
-    if (!values.includes(tag)) set([...values, tag]);
     search("");
   };
   return (
@@ -381,18 +385,13 @@ function applyLiked(profile, liked, eras, host) {
   const next = suggestionsFrom(liked, eras, skip);
   const values = { liked };
   const genres = profile.top_genres || [];
+  const allowed = (genre) => !(profile.veto_genres || []).includes(genre);
   if (
-    !genres.length ||
-    sameList(
-      genres.filter((genre) => !(profile.veto_genres || []).includes(genre)),
-      previous.top_genres.filter(
-        (genre) => !(profile.veto_genres || []).includes(genre),
-      ),
-    )
+    !profile.manual_genres &&
+    (!genres.length ||
+      sameList(genres.filter(allowed), previous.top_genres.filter(allowed)))
   ) {
-    values.top_genres = next.top_genres.filter(
-      (genre) => !(profile.veto_genres || []).includes(genre),
-    );
+    values.top_genres = next.top_genres.filter(allowed);
   }
   if (!profile.people?.length || samePeople(profile.people, previous.people)) {
     values.people = next.people;
@@ -406,7 +405,10 @@ function applyLiked(profile, liked, eras, host) {
     );
   }
   if (!liked.length) values.skip_auto_directors = false;
-  if (!profile.tags?.length || sameList(profile.tags, previous.tags))
+  if (
+    !profile.manual_tags &&
+    (!profile.tags?.length || sameList(profile.tags, previous.tags))
+  )
     values.tags = next.tags;
   if (
     host &&
@@ -443,7 +445,7 @@ export function LikedFilms({ profile, change, eras, host }) {
     results([]);
     focus(0);
     note("");
-    if (name.length < 2) return;
+    if (!name) return;
     const timer = setTimeout(async () => {
       note("Searching…");
       try {
@@ -542,8 +544,7 @@ export function LikedFilms({ profile, change, eras, host }) {
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => select(film)}
             >
-              {filmTitle(film.title)}
-              {film.year ? " · " + film.year : ""}
+              {filmLabel(film)}
             </button>
           ))}
         </div>
@@ -585,7 +586,7 @@ export function LikedFilms({ profile, change, eras, host }) {
                 )
               }
             >
-              {filmTitle(film.title)} ×
+              {filmLabel(film)} ×
             </button>
           ))}
         </div>
@@ -748,8 +749,8 @@ export default function Taste({ profile, change, genres }) {
       </div>
       <p className="hint">
         {picking
-          ? "Each film must match at least one of your picks. Leave blank for any genre."
-          : "These genres are off the list for everyone."}
+          ? "Exact matches include at least one of your picks. Leave blank for any genre."
+          : "Exact matches exclude these genres for everyone. If there are too few options, a near match may include a vetoed genre."}
       </p>
       <div
         className={"chips " + (picking ? "" : "veto")}
@@ -764,7 +765,13 @@ export default function Taste({ profile, change, genres }) {
             disabled={
               other.includes(g) || (current.length >= 3 && !current.includes(g))
             }
-            onClick={() => change({ [kind]: toggle(current, g) })}
+            onClick={() =>
+              change(
+                picking
+                  ? { top_genres: toggle(current, g), manual_genres: true }
+                  : { veto_genres: toggle(current, g) },
+              )
+            }
           >
             {current.includes(g) ? (picking ? "✓ " : "− ") : ""}
             {g}
@@ -783,7 +790,7 @@ export default function Taste({ profile, change, genres }) {
         </summary>
         <p className="hint">
           Exact matches include at least one of your selected actors or
-          directors. Tags influence ranking.
+          directors. Tags help rank films when you have liked films or ratings.
         </p>
         <People
           values={profile.people}
@@ -798,7 +805,7 @@ export default function Taste({ profile, change, genres }) {
         />
         <Tags
           values={profile.tags || []}
-          set={(tags) => change({ tags })}
+          set={(tags) => change({ tags, manual_tags: true })}
         />
       </details>
     </section>
