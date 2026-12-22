@@ -16,6 +16,26 @@ from psycopg2.extras import execute_values
 from apply_schema import load_database_url
 
 HEADER = ["movie_id", "title", "year", "genres", "imdb", "tmdb", "n", "total"]
+KNOWN_GENRES = {
+    "Action",
+    "Adventure",
+    "Animation",
+    "Children's",
+    "Comedy",
+    "Crime",
+    "Documentary",
+    "Drama",
+    "Fantasy",
+    "Film-Noir",
+    "Horror",
+    "Musical",
+    "Mystery",
+    "Romance",
+    "Sci-Fi",
+    "Thriller",
+    "War",
+    "Western",
+}
 
 
 def rows(z, name):
@@ -100,8 +120,6 @@ def credits(row, folder, tmdb):
 
 
 def load(cur, path, folder):
-    cur.execute("SELECT name,genre_id FROM genres")
-    genres = dict(cur.fetchall())
     cur.execute("""SELECT movie_id,imdb_id,tmdb_id,external_count,
                        director,actors,country,original_language FROM movies""")
     existing = cur.fetchall()
@@ -109,7 +127,7 @@ def load(cur, path, folder):
     imdb = {str(i).removeprefix("tt").lstrip("0") for _, i, *_ in existing if i}
     tmdbs = {t for _, _, t, *_ in existing if t}
     added = {(i, t): old for i, _, t, n, *old in existing if n > 0}
-    movies, relations, details = [], [], []
+    movies, details = [], []
     with path.open(encoding="utf-8", newline="") as source:
         for row in csv.DictReader(source):
             mid, t = int(row["movie_id"]), int(row["tmdb"])
@@ -127,7 +145,9 @@ def load(cur, path, folder):
                 continue
             if mid in ids or (im and im in imdb) or t in tmdbs:
                 continue
-            recognized = {genres[g] for g in row["genres"].split("|") if g in genres}
+            recognized = [
+                name for name in row["genres"].split("|") if name in KNOWN_GENRES
+            ]
             if not recognized:
                 continue
             ids.add(mid)
@@ -138,6 +158,7 @@ def load(cur, path, folder):
                     mid,
                     row["title"],
                     int(row["year"]),
+                    "|".join(recognized),
                     row["imdb"],
                     t,
                     int(row["n"]),
@@ -145,15 +166,11 @@ def load(cur, path, folder):
                     *credits(row, folder, t),
                 )
             )
-            relations.extend((mid, g) for g in recognized)
     execute_values(
         cur,
-        """INSERT INTO movies(movie_id,title,year,imdb_id,tmdb_id,external_count,
+        """INSERT INTO movies(movie_id,title,year,genre,imdb_id,tmdb_id,external_count,
         external_sum,director,actors,country,original_language) VALUES %s""",
         movies,
-    )
-    execute_values(
-        cur, "INSERT INTO movie_genres(movie_id,genre_id) VALUES %s", relations
     )
     if details:
         cur.executemany(

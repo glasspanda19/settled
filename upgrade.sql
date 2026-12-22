@@ -29,3 +29,29 @@ CREATE TABLE IF NOT EXISTS watch_rooms (
     expires_at timestamptz NOT NULL DEFAULT now() + interval '1 day'
 );
 CREATE INDEX IF NOT EXISTS watch_rooms_expiry ON watch_rooms (expires_at);
+-- Keep genres on the movie row. Copy any remaining lookup-table values first.
+ALTER TABLE movies ADD COLUMN IF NOT EXISTS genre text;
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.tables
+        WHERE table_schema='public' AND table_name='movie_genres'
+    ) AND EXISTS (
+        SELECT 1 FROM information_schema.tables
+        WHERE table_schema='public' AND table_name='genres'
+    ) THEN
+        UPDATE movies m
+        SET genre = sub.genre
+        FROM (
+            SELECT mg.movie_id,
+                   string_agg(g.name, '|' ORDER BY g.genre_id) AS genre
+            FROM movie_genres mg
+            JOIN genres g ON g.genre_id = mg.genre_id
+            GROUP BY mg.movie_id
+        ) sub
+        WHERE m.movie_id = sub.movie_id
+          AND (m.genre IS NULL OR m.genre = '');
+    END IF;
+END $$;
+DROP TABLE IF EXISTS movie_genres;
+DROP TABLE IF EXISTS genres;

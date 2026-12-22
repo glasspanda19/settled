@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Replace the sample rows in Railway Postgres with movielens_enriched.csv.
 
-Keeps occupations, age_groups, and genres. Adds the HetRec columns on movies
-if they are missing, then reloads users, movies, movie_genres, and ratings.
+Keeps occupations and age_groups. Adds the HetRec columns on movies
+if they are missing, then reloads users, movies, and ratings.
 
 The CSV repeats director, cast, and location text on every rating row. Those
 values are stored once per movie here, because copying the wide file filled
@@ -110,6 +110,7 @@ def read_csv(path: Path):
                     movie_id,
                     TITLE_YEAR.sub("", row["Title"]),
                     int(row["Release_Year"]),
+                    "|".join(names),
                     blank_text(row["IMDbID"]),
                     blank_text(row["Director"]),
                     blank_text(row["Actors"]),
@@ -149,20 +150,39 @@ def main() -> None:
         conn.autocommit = False
         with conn.cursor() as cur:
             cur.execute("SET statement_timeout = 0")
-            cur.execute("SELECT name, genre_id FROM genres")
-            genre_ids = {name: genre_id for name, genre_id in cur.fetchall()}
+            known = {
+                "Action",
+                "Adventure",
+                "Animation",
+                "Children's",
+                "Comedy",
+                "Crime",
+                "Documentary",
+                "Drama",
+                "Fantasy",
+                "Film-Noir",
+                "Horror",
+                "Musical",
+                "Mystery",
+                "Romance",
+                "Sci-Fi",
+                "Thriller",
+                "War",
+                "Western",
+            }
             unknown = sorted(
-                {name for names in genres.values() for name in names} - set(genre_ids)
+                {name for names in genres.values() for name in names} - known
             )
             if unknown:
-                raise SystemExit(f"genres not in the lookup table: {unknown}")
+                raise SystemExit(f"unrecognized genres: {unknown}")
 
             for column, col_type in MOVIE_COLUMN_TYPES:
                 cur.execute(
                     f"ALTER TABLE movies ADD COLUMN IF NOT EXISTS {column} {col_type}"
                 )
+            cur.execute("ALTER TABLE movies ADD COLUMN IF NOT EXISTS genre TEXT")
 
-            cur.execute("TRUNCATE ratings, movie_genres, movies, users")
+            cur.execute("TRUNCATE ratings, movies, users")
             copy_rows(
                 cur,
                 "users",
@@ -176,6 +196,7 @@ def main() -> None:
                     "movie_id",
                     "title",
                     "year",
+                    "genre",
                     "imdb_id",
                     "director",
                     "actors",
@@ -189,16 +210,6 @@ def main() -> None:
                 ],
                 movies.values(),
             )
-            copy_rows(
-                cur,
-                "movie_genres",
-                ["movie_id", "genre_id"],
-                (
-                    (movie_id, genre_ids[name])
-                    for movie_id, names in genres.items()
-                    for name in names
-                ),
-            )
             print("copying ratings...", flush=True)
             copy_rows(
                 cur,
@@ -209,10 +220,8 @@ def main() -> None:
 
             cur.execute(
                 """
-                SELECT COUNT(*) FROM movies m
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM movie_genres mg WHERE mg.movie_id = m.movie_id
-                )
+                SELECT COUNT(*) FROM movies
+                WHERE genre IS NULL OR btrim(genre) = ''
                 """
             )
             (movies_without_genres,) = cur.fetchone()
@@ -223,7 +232,7 @@ def main() -> None:
 
             print(f"{'table':<16} {'rows':>8}")
             print("-" * 26)
-            for table in ("users", "movies", "movie_genres", "ratings"):
+            for table in ("users", "movies", "ratings"):
                 cur.execute(f"SELECT COUNT(*) FROM {table}")
                 (count,) = cur.fetchone()
                 print(f"{table:<16} {count:>8}")

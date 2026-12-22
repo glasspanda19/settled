@@ -137,9 +137,9 @@ def canonical(obj):
 
 def snapshot(conn, output, label):
     with conn, conn.cursor() as cur:
-        cur.execute("""SELECT m.movie_id, m.year, m.country, array_agg(g.name ORDER BY g.name)
-                       FROM movies m JOIN movie_genres mg USING(movie_id)
-                       JOIN genres g USING(genre_id) GROUP BY m.movie_id ORDER BY m.movie_id""")
+        cur.execute("""SELECT m.movie_id, m.year, m.country,
+                              string_to_array(m.genre, '|')
+                       FROM movies m ORDER BY m.movie_id""")
         rows = cur.fetchall()
         cur.execute("""SELECT count(*), min(year), max(year),
                        (SELECT count(*) FROM ratings), pg_database_size(current_database())

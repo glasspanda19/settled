@@ -136,10 +136,9 @@ ANCHOR_STARS = {"loved": 5.0, "liked": 4.0, "meh": 2.0}
 ENGLISH_COUNTRIES = {"USA", "UK", "Canada", "Australia", "Ireland", "New Zealand"}
 
 MOVIE_GENRES_SQL = """
-SELECT mg.movie_id, array_agg(g.name ORDER BY g.genre_id)
-FROM movie_genres mg
-JOIN genres g ON g.genre_id = mg.genre_id
-GROUP BY mg.movie_id
+SELECT movie_id, string_to_array(genre, '|')
+FROM movies
+WHERE genre IS NOT NULL AND genre <> ''
 """
 
 
@@ -402,9 +401,10 @@ def payload():
 @app.get("/api/genres")
 def genres():
     with transaction() as cur:
-        cur.execute("""SELECT name FROM genres g WHERE EXISTS
-                (SELECT 1 FROM movie_genres mg WHERE mg.genre_id=g.genre_id)
-                ORDER BY name""")
+        cur.execute("""SELECT DISTINCT btrim(name)
+                       FROM movies, unnest(string_to_array(genre, '|')) AS name
+                       WHERE btrim(name) <> ''
+                       ORDER BY 1""")
         names = [r[0] for r in cur]
         cur.execute(
             """SELECT year, bool_or(country=ANY(%s))

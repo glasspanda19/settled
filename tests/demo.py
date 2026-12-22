@@ -31,9 +31,7 @@ def _load_classics(cur, archives):
             }
     elif meta:
         print("Skipping credits, add ml-32m.zip for its IMDb crosswalk.")
-    cur.execute("SELECT name,genre_id FROM genres")
-    genres = dict(cur.fetchall())
-    films, relations = [], []
+    films = []
     with ZipFile(archives / "ml-1m.zip") as z:
 
         def rows(filename):
@@ -50,20 +48,19 @@ def _load_classics(cur, archives):
                     mid,
                     title[:-6].strip(),
                     int(title[-5:-1]),
+                    types,
                     links.get(mid),
                     extra.get("director"),
                     extra.get("actors"),
                     extra.get("country"),
                 )
             )
-            relations.extend((mid, genres[t]) for t in types.split("|"))
         execute_values(
             cur,
-            """INSERT INTO movies(movie_id,title,year,imdb_id,director,actors,country)
+            """INSERT INTO movies(movie_id,title,year,genre,imdb_id,director,actors,country)
             VALUES %s""",
             films,
         )
-        execute_values(cur, "INSERT INTO movie_genres VALUES %s", relations)
         execute_values(
             cur,
             """INSERT INTO users(user_id,gender,age_id,occupation_id,zip_code)

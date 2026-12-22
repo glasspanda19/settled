@@ -4,7 +4,7 @@
 --
 -- The CSV is denormalized (one row per rating, with user and movie
 -- fields repeated). This schema splits that into users, movies, and
--- ratings, plus lookup/junction tables for coded fields and genres.
+-- ratings, plus lookup tables for coded demographic fields.
 
 PRAGMA foreign_keys = ON;
 
@@ -22,11 +22,6 @@ CREATE TABLE age_groups (
     description TEXT NOT NULL UNIQUE
 );
 
-CREATE TABLE genres (
-    genre_id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE
-);
-
 -- ---------------------------------------------------------------------------
 -- Core tables (populated from the CSV)
 -- ---------------------------------------------------------------------------
@@ -40,13 +35,14 @@ CREATE TABLE users (
 );
 
 -- Title is stored without the trailing "(YYYY)"; year is extracted.
--- Director, actors, country, locations, and tags are pipe-separated
--- lists from the HetRec enrichment. Rotten Tomatoes scores are blank
--- when the source value was missing or zero.
+-- Genre, director, actors, country, locations, and tags are pipe-separated
+-- lists. Rotten Tomatoes scores are blank when the source value was
+-- missing or zero.
 CREATE TABLE movies (
     movie_id INTEGER PRIMARY KEY,
     title TEXT NOT NULL,
     year INTEGER NOT NULL CHECK (year BETWEEN 1870 AND 2100),
+    genre TEXT,
     imdb_id TEXT,
     director TEXT,
     actors TEXT,
@@ -57,12 +53,6 @@ CREATE TABLE movies (
     rt_all_critics_score INTEGER,
     rt_audience_rating NUMERIC,
     rt_audience_score INTEGER
-);
-
-CREATE TABLE movie_genres (
-    movie_id INTEGER NOT NULL REFERENCES movies (movie_id) ON DELETE CASCADE,
-    genre_id INTEGER NOT NULL REFERENCES genres (genre_id),
-    PRIMARY KEY (movie_id, genre_id)
 );
 
 -- One rating per (user, movie) pair, matching MovieLens 1M.
@@ -77,7 +67,6 @@ CREATE TABLE ratings (
 CREATE INDEX idx_users_occupation ON users (occupation_id);
 CREATE INDEX idx_users_age ON users (age_id);
 CREATE INDEX idx_movies_year ON movies (year);
-CREATE INDEX idx_movie_genres_genre ON movie_genres (genre_id);
 CREATE INDEX idx_ratings_movie ON ratings (movie_id);
 CREATE INDEX idx_ratings_rated_at ON ratings (rated_at);
 
@@ -117,26 +106,6 @@ INSERT INTO age_groups (age_id, description) VALUES
     (50, '50-55'),
     (56, '56+');
 
-INSERT INTO genres (name) VALUES
-    ('Action'),
-    ('Adventure'),
-    ('Animation'),
-    ('Children''s'),
-    ('Comedy'),
-    ('Crime'),
-    ('Documentary'),
-    ('Drama'),
-    ('Fantasy'),
-    ('Film-Noir'),
-    ('Horror'),
-    ('Musical'),
-    ('Mystery'),
-    ('Romance'),
-    ('Sci-Fi'),
-    ('Thriller'),
-    ('War'),
-    ('Western');
-
 -- ---------------------------------------------------------------------------
 -- Sample rows from settled_movielens_sample.csv
 -- ---------------------------------------------------------------------------
@@ -153,38 +122,17 @@ INSERT INTO users (user_id, gender, age_id, occupation_id, zip_code) VALUES
     (4498, 'M', 50, 7,  '76054'),
     (3001, 'M', 18, 4,  '94704');
 
-INSERT INTO movies (movie_id, title, year) VALUES
-    (3175, 'Galaxy Quest', 1999),
-    (145,  'Bad Boys', 1995),
-    (1985, 'Halloween 4: The Return of Michael Myers', 1988),
-    (893,  'Mother Night', 1996),
-    (3361, 'Bull Durham', 1988),
-    (3535, 'American Psycho', 2000),
-    (2529, 'Planet of the Apes', 1968),
-    (923,  'Citizen Kane', 1941),
-    (2822, 'Medicine Man', 1992),
-    (1205, 'Transformers: The Movie, The', 1986);
-
-INSERT INTO movie_genres (movie_id, genre_id)
-SELECT 3175, genre_id FROM genres WHERE name IN ('Adventure', 'Comedy', 'Sci-Fi')
-UNION ALL
-SELECT 145,  genre_id FROM genres WHERE name IN ('Action')
-UNION ALL
-SELECT 1985, genre_id FROM genres WHERE name IN ('Horror')
-UNION ALL
-SELECT 893,  genre_id FROM genres WHERE name IN ('Drama')
-UNION ALL
-SELECT 3361, genre_id FROM genres WHERE name IN ('Comedy')
-UNION ALL
-SELECT 3535, genre_id FROM genres WHERE name IN ('Comedy', 'Horror', 'Thriller')
-UNION ALL
-SELECT 2529, genre_id FROM genres WHERE name IN ('Action', 'Sci-Fi')
-UNION ALL
-SELECT 923,  genre_id FROM genres WHERE name IN ('Drama')
-UNION ALL
-SELECT 2822, genre_id FROM genres WHERE name IN ('Adventure', 'Romance')
-UNION ALL
-SELECT 1205, genre_id FROM genres WHERE name IN ('Action', 'Animation', 'Children''s', 'Sci-Fi', 'Thriller', 'War');
+INSERT INTO movies (movie_id, title, year, genre) VALUES
+    (3175, 'Galaxy Quest', 1999, 'Adventure|Comedy|Sci-Fi'),
+    (145,  'Bad Boys', 1995, 'Action'),
+    (1985, 'Halloween 4: The Return of Michael Myers', 1988, 'Horror'),
+    (893,  'Mother Night', 1996, 'Drama'),
+    (3361, 'Bull Durham', 1988, 'Comedy'),
+    (3535, 'American Psycho', 2000, 'Comedy|Horror|Thriller'),
+    (2529, 'Planet of the Apes', 1968, 'Action|Sci-Fi'),
+    (923,  'Citizen Kane', 1941, 'Drama'),
+    (2822, 'Medicine Man', 1992, 'Adventure|Romance'),
+    (1205, 'Transformers: The Movie, The', 1986, 'Action|Animation|Children''s|Sci-Fi|Thriller|War');
 
 INSERT INTO ratings (user_id, movie_id, rating, rated_at) VALUES
     (2747, 3175, 5, 973211459),

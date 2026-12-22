@@ -121,11 +121,8 @@ def test_people(client):
 
 def test_favorite_slot_respects_hard_requirements(client, db):
     with db, db.cursor() as cur:
-        cur.execute("""INSERT INTO movies(movie_id,title,year,actors)
-                       VALUES(90001,'Extra',2000,'Someone Special')""")
-        cur.execute(
-            """INSERT INTO movie_genres SELECT 90001, genre_id FROM genres WHERE name='Comedy'"""
-        )
+        cur.execute("""INSERT INTO movies(movie_id,title,year,genre,actors)
+                       VALUES(90001,'Extra',2000,'Comedy','Someone Special')""")
         cur.execute(
             """UPDATE movies SET external_count=100,external_sum=50 WHERE movie_id=90001"""
         )
