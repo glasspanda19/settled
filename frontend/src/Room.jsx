@@ -168,7 +168,7 @@ export default function Room({ code, catalog, onSaved }) {
       accept(next);
       offline("");
       if (
-        ["generate", "reopen", "lock", "join", "edit", "submit", "more"].includes(
+        ["generate", "reopen", "lock", "join", "edit", "submit"].includes(
           action,
         )
       )

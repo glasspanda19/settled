@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
-import { filmLabel, filmTitle as title } from "./filmTitle";
+import { filmLabel, filmTitle as title, identifyReleases } from "./filmTitle";
 
 function LogRating({ movie, onSaved }) {
   const [stars, rate] = useState(4),
@@ -107,13 +107,27 @@ export default function Shortlist({ result, room, send, back, busy, onSaved }) {
     room
       ? room.totals[id]
       : Object.values(votes).reduce((sum, m) => sum + (m[id] || 0), 0);
-  const cards = [...result.suggestions].sort(
+  const cards = identifyReleases(result.suggestions).sort(
     (a, b) => total(b.movie_id) - total(a.movie_id),
   );
   const locked = room ? room.locked : lock;
   const selected = cards.find((m) => m.movie_id === locked);
   const canEdit = !room || room.isHost;
   const localGroup = !room && cards[0]?.members.length > 1;
+  const requestedFrom = useRef(null);
+  const list = useRef(null);
+  useEffect(() => {
+    if (busy || requestedFrom.current == null) return;
+    // Only move the viewer who requested more. Votes can change the display
+    // order, so locate the appended film by ID after the cards render.
+    const first = result.suggestions[requestedFrom.current];
+    requestedFrom.current = null;
+    if (!first) return;
+    const index = cards.findIndex((m) => m.movie_id === first.movie_id);
+    const card = list.current?.children[index];
+    card?.focus({ preventScroll: true });
+    card?.scrollIntoView({ block: "start" });
+  }, [busy, result.suggestions, cards]);
   function vote(movie_id, value) {
     const next = my[movie_id] === value ? 0 : value;
     if (room) send("vote", { movie_id, vote: next });
@@ -215,18 +229,21 @@ export default function Shortlist({ result, room, send, back, busy, onSaved }) {
           Cast your votes. The host can lock in the leading film.
         </p>
       )}
-      <ol className="cards">
+      <ol className="cards" ref={list}>
         {cards.map((m, i) => {
           const id = m.movie_id;
           const reasons = m.explanation.split(" • ").slice(1);
           if (m.relaxed_filters?.length)
             reasons[0] = "Near match · " + m.relaxed_filters.join(", ");
           return (
-            <li key={id} className="panel card">
+            <li key={id} className="panel card" tabIndex={-1}>
               <div className="number">{String(i + 1).padStart(2, "0")}</div>
               <div className="film">
                 <h3>{title(m.title)}</h3>
-                <p className="hint">{[m.year, ...m.genres].join(" · ")}</p>
+                <p className="hint">
+                  {[m.year, ...m.genres].join(" · ")}
+                  {m.ambiguous_title && " · #" + id}
+                </p>
                 {m.members.length > 1 && (
                   <div className="line estimates">
                     {m.members.map((p) => (
@@ -277,7 +294,14 @@ export default function Shortlist({ result, room, send, back, busy, onSaved }) {
       </ol>
       {result.more && !locked && (
         <div className="line load-more">
-          <button disabled={busy} onClick={() => (room ? send("more") : null)}>
+          <button
+            disabled={busy}
+            onClick={() => {
+              if (!room) return;
+              requestedFrom.current = result.suggestions.length;
+              send("more");
+            }}
+          >
             Load more results
           </button>
         </div>
