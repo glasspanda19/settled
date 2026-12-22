@@ -105,6 +105,8 @@ def test_shortlist_fills_after_seen_matches(client):
     assert len(ids) == 10
     assert ids[-1] == 3535
     assert result["suggestions"][-1]["relaxed"]
+    assert result["suggestions"][-1]["relaxed_filters"] == ["already seen"]
+    assert all(m["relaxed_filters"] == ["release period"] for m in result["suggestions"][:-1])
 
 
 @pytest.mark.parametrize(
@@ -218,6 +220,46 @@ def test_movie_search_parentheses_spaces_and_remakes(client, db):
     finally:
         with db, db.cursor() as cur:
             cur.execute("DELETE FROM movies WHERE movie_id BETWEEN 93000 AND 93014")
+
+
+def test_movie_search_separators_single_letters_and_years(client, db):
+    rows = [
+        ("WALL·E", 2008), ("Spider-Man", 2002), ("M", 1931), ("M", 1951),
+        ("Lion King, The", 1994), ("The Lion King", 2019),
+        ("Blade Runner 2049", 2017), ("Blade Runner", 1982), ("1984", 1984),
+        ("Spider Man Returns", 2018), ("Spider-Man: Homecoming", 2017),
+        ("Godzilla 2000 (Gojira ni-sen mireniamu)", 1999), ("Godzilla Returns", 2000),
+    ]
+    with db, db.cursor() as cur:
+        cur.executemany(
+            "INSERT INTO movies(movie_id,title,year) VALUES(%s,%s,%s)",
+            [(94000 + i, title, year) for i, (title, year) in enumerate(rows)],
+        )
+
+    def search(q):
+        response = client.get("/api/movies", query_string={"q": q})
+        assert response.status_code == 200
+        return [r["movie_id"] for r in response.json["movies"]]
+
+    try:
+        for q in ("WALL-E", "Wall E", "WALL·E", "WALL–E"):
+            assert search(q) == [94000]
+        assert search("Spider Man")[0] == 94001
+        assert search("Spider Man Homecoming") == [94010]
+        assert set(search(" m ")) == {94002, 94003}
+        assert search("M (1931)") == [94002]
+        assert search("The Lion King (1994)") == [94004]
+        assert search("The Lion King 2019") == [94005]
+        assert search("The Lion King (2001)") == []
+        assert search("Blade Runner 2049") == [94006]
+        assert search("Blade Runner 2049 (2017)") == [94006]
+        assert search("Godzilla 2000") == [94011]
+        assert search("Godzilla (2000)") == [94012]
+        assert search("1984") == [94008]
+        assert search(" ") == search("%") == search("_") == []
+    finally:
+        with db, db.cursor() as cur:
+            cur.execute("DELETE FROM movies WHERE movie_id BETWEEN 94000 AND 94012")
 
 
 def test_people(client):
@@ -487,6 +529,8 @@ def test_room_remembers_manual_period_and_actor_origin(client):
     url = "/api/rooms/" + client.post("/api/rooms", json={"name": "Host"}).json["code"]
     answers = {
         "manual_period": True,
+        "manual_genres": True,
+        "manual_tags": True,
         "people": [
             {"kind": "actor", "name": "Auto", "autofilled": True},
             {"kind": "actor", "name": "Manual"},
@@ -497,6 +541,7 @@ def test_room_remembers_manual_period_and_actor_origin(client):
     saved = client.get(url).json["survey"]
     assert saved["year_min"] is None and saved["year_max"] is None
     assert saved["manual_period"] is True
+    assert saved["manual_genres"] is saved["manual_tags"] is True
     assert saved["people"] == answers["people"]
 
 
@@ -515,6 +560,9 @@ def test_room_conflict_and_recovery(client):
     assert conflict["phase"] == "vote" and conflict["eligible"] == 0
     assert len(conflict["suggestions"]) == 10
     assert all(m["relaxed"] for m in conflict["suggestions"])
+    for movie in conflict["suggestions"]:
+        expected = "vetoed genre" if "Comedy" in movie["genres"] else "wanted genre"
+        assert movie["relaxed_filters"] == [expected]
     opened = client.post(url, json={"action": "reopen", "round": 2}).json
     assert opened["phase"] == "survey" and not opened["suggestions"]
     client.post(
@@ -748,6 +796,47 @@ def test_load_more_appends_ranked_films(client, db):
     finally:
         with db, db.cursor() as cur:
             cur.execute("DELETE FROM movies WHERE movie_id BETWEEN 91001 AND 91005")
+
+
+def test_more_keeps_votes_after_rating_and_unlock(client, db):
+    with db, db.cursor() as cur:
+        cur.execute("""INSERT INTO movies(movie_id,title,year,genre)
+                       SELECT i, 'Extra ' || i, 1999, 'Extra genre'
+                       FROM generate_series(95001,95025) AS i""")
+    try:
+        guest = app.test_client()
+        url = "/api/rooms/" + client.post("/api/rooms", json={"name": "Jo"}).json["code"]
+
+        def action(viewer, verb, turn, **data):
+            result = viewer.post(url, json=dict(action=verb, round=turn, **data))
+            assert result.status_code == 200, result.json
+            return result.json
+
+        action(guest, "join", 1, name="Sam")
+        for user in (client, guest):
+            action(user, "submit", 1, survey={"top_genres": ["Extra genre"]})
+        first = action(client, "generate", 1)["suggestions"]
+        mid = first[1]["movie_id"]
+        for user in (client, guest):
+            action(user, "vote", 2, movie_id=mid, vote=1)
+        action(client, "lock", 2, movie_id=mid)
+        rating = guest.post("/api/rate", json={"movie_id": mid, "rating": 4})
+        assert rating.status_code == 200
+        action(client, "unlock", 3)
+        expanded = action(guest, "more", 4)
+        assert expanded["suggestions"][:10] == first
+        assert len({m["movie_id"] for m in expanded["suggestions"]}) == 20
+        for user in (client, guest):
+            saved = user.get(url).json
+            assert saved["totals"][str(mid)] == 2
+            assert saved["votes"][str(mid)] == 1
+        action(client, "lock", 4, movie_id=mid)
+        reopened = action(client, "reopen", 5)
+        assert not reopened["votes"] and not reopened["suggestions"]
+    finally:
+        with db, db.cursor() as cur:
+            cur.execute("DELETE FROM ratings WHERE movie_id BETWEEN 95001 AND 95025")
+            cur.execute("DELETE FROM movies WHERE movie_id BETWEEN 95001 AND 95025")
 
 
 def test_database_error_and_recovery(client, monkeypatch):
