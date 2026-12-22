@@ -145,6 +145,48 @@ def test_available_periods_and_familiar_films(client):
     )
 
 
+def test_movie_search_titles_and_literal_characters(client, db):
+    rows = [
+        ("Matrix, The", 1999),
+        ("Beautiful Mind, A", 2001),
+        ("Education, An", 2009),
+        ("Incredibles, The (Alternate title)", 2004),
+        ("100% Real", 1998),
+        ("1000 Real", 1990),
+        ("X_Y", 1988),
+        ("XAY", 1989),
+        (r"X\Y", 1987),
+    ] + [(f"The Matrix sequel {i}", 2020) for i in range(10)]
+    with db, db.cursor() as cur:
+        cur.executemany(
+            "INSERT INTO movies(movie_id,title,year,external_count) VALUES(%s,%s,%s,%s)",
+            [(92000 + i, title, year, i) for i, (title, year) in enumerate(rows)],
+        )
+
+    def search(q):
+        response = client.get("/api/movies", query_string={"q": q})
+        assert response.status_code == 200
+        return [r["movie_id"] for r in response.json["movies"]]
+
+    try:
+        for q in ["the Matrix", "   tHe    MATRIX ", "Matrix"]:
+            ids = search(q)
+            assert ids[0] == 92000
+            assert len(set(ids)) == len(ids) == 8
+        assert search("Matrix, The") == [92000]
+        assert search("A Beautiful M") == [92001]
+        assert search("An Education") == [92002]
+        assert search("The Incredibles") == [92003]
+        assert search("The Incredibles (Alternate title)") == [92003]
+        assert search("100%") == [92004]
+        assert search("X_") == [92006]
+        assert search(r"X\Y") == [92008]
+        assert search(" M ") == []
+    finally:
+        with db, db.cursor() as cur:
+            cur.execute("DELETE FROM movies WHERE movie_id BETWEEN 92000 AND 92018")
+
+
 def test_people(client):
     person = {"name": "Sigourney Weaver", "kind": "actor"}
     assert person in client.get("/api/people?q=weaver").json["people"]
@@ -375,6 +417,39 @@ def test_room(client):
     assert host.get(url).status_code == 404
 
 
+@pytest.mark.parametrize(
+    "auto,extra,other,expected",
+    [
+        (True, [], {}, 1),
+        (False, [], {}, None),
+        (True, [{"name": "Another", "kind": "actor"}], {}, None),
+        (True, [], {"veto_genres": ["Action"]}, None),
+        (True, [], {"people": [{"name": "Another", "kind": "director"}]}, None),
+    ],
+)
+def test_director_hint_only_for_the_affected_viewer(client, auto, extra, other, expected):
+    guest = app.test_client()
+    url = "/api/rooms/" + client.post("/api/rooms", json={"name": "Host"}).json["code"]
+    guest.post(url, json={"action": "join", "name": "Guest"})
+    # Bad Boys is the only unseen 90s Action film after the period filter.
+    host_survey = dict(year_min=1990, year_max=1999, **other)
+    survey = dict(
+        liked=[dict(movie_id=3175, director="Sample")],
+        top_genres=["Action"],
+        people=[dict(name="Sample", kind="director", autofilled=auto), *extra],
+    )
+    for viewer, answers in [(client, host_survey), (guest, survey)]:
+        res = viewer.post(url, json=dict(action="submit", round=1, survey=answers))
+        assert res.status_code == 200
+    host = client.post(url, json=dict(action="generate", round=1)).json
+    assert host["eligible"] == 0 and len(host["suggestions"]) == 10
+    assert "matches_without_directors" not in host and "director_options" not in host
+    assert guest.get(url).json.get("matches_without_directors") == expected
+    opened = client.post(url, json=dict(action="reopen", round=2)).json
+    assert opened["phase"] == "survey"
+    assert "matches_without_directors" not in guest.get(url).json
+
+
 def test_room_conflict_and_recovery(client):
     guest = app.test_client()
     url = "/api/rooms/" + client.post("/api/rooms", json={"name": "Host"}).json["code"]
@@ -512,7 +587,7 @@ def test_history_precedence_and_frozen_model():
     assert survey["seeds"]["actors"]["A"] == (2, 7.0)
     assert survey["seeds"]["actors"]["B"] == (1, 5.0)
     assert survey["seeds"]["directors"]["D"] == (2, 7.0)
-    expected = predict_rating(
+    features = dict(
         user_mean=smooth_mean(3, 2),
         movie_mean=smooth_mean(365, 100),
         user_all_genres=smooth_mean(7, 2),
@@ -524,6 +599,20 @@ def test_history_precedence_and_frozen_model():
         user_tags=smooth_mean(7, 2),
         log_movie_count=math.log1p(100),
     )
+    # The frozen training equation and the serving mix are separate contracts.
+    assert predict_rating(**features) == pytest.approx(3.666126405379229)
+    # All seven signals in docs/model.md are active here. The app uses the
+    # magnitude of the viewer coefficient and omits the intercept and log count.
+    weights = {
+        "movie_mean": 0.745067,
+        "user_mean": 0.336828,
+        "user_all_genres": 0.755415,
+        "user_director": 0.382744,
+        "user_actors": 0.475224,
+        "user_decade": 0.386325,
+        "user_tags": 0.602552,
+    }
+    expected = sum(features[k] * w for k, w in weights.items()) / sum(weights.values())
     actual = predicted_stars(
         catalog[1][2], ["Comedy"], (smooth_mean(365, 100), math.log1p(100)), survey
     )

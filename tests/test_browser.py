@@ -34,6 +34,44 @@ def walkthrough(base, screens=None):
             p.set_default_timeout(9000)
             return p
 
+        # A liked movie should be easy to find and its auto-filled director
+        # should be removable without losing the movie or a manual pick.
+        viewer = page(375, 844)
+        viewer.goto(base)
+        viewer.get_by_label("Your name").fill("Sam")
+        click(viewer, "Create room")
+        films = viewer.get_by_placeholder("Search a film")
+        films.fill("The Matrix")
+        expect(viewer.get_by_role("option").first).to_have_text("The Matrix · 1999")
+        films.press("Enter")
+        clear = viewer.get_by_role("button", name="Clear auto-filled directors")
+        expect(clear).to_be_in_viewport(ratio=1)
+        viewer.wait_for_function(
+            """() => document.querySelector('.director-filter button').getBoundingClientRect().bottom
+                <= document.querySelector('.dock').getBoundingClientRect().top"""
+        )
+        click(viewer, "Submit survey")
+        click(viewer, "Find movies")
+        expect(viewer.locator(".card")).to_have_count(10)
+        viewer.get_by_text("1 film would match", exact=False).wait_for()
+        viewer.once("dialog", lambda dlg: dlg.accept())
+        click(viewer, "Reopen survey")
+        viewer.reload()
+        viewer.get_by_text("People & tags", exact=False).click()
+        viewer.get_by_placeholder("Search a name").fill("Alex")
+        viewer.get_by_role("option", name="Alex 1 · actor").click()
+        clear.click()
+        expect(viewer.get_by_text("Alex 1 · actor ×")).to_be_visible()
+        expect(viewer.get_by_text("The Matrix ×")).to_be_visible()
+        expect(viewer.get_by_text("Sample · director ×")).to_have_count(0)
+        click(viewer, "Alex 1 · actor ×")
+        click(viewer, "Submit survey")
+        click(viewer, "Find movies")
+        viewer.get_by_text("1 matched every filter", exact=False).wait_for()
+        expect(viewer.locator(".card h3").first).to_have_text("Bad Boys")
+        assert viewer.evaluate("document.documentElement.scrollWidth") == 375
+        viewer.close()
+
         host = page(1366, 920)
         guest = page(390, 844)
         host.goto(base)
@@ -171,6 +209,10 @@ def test_browser():
             cur.execute(
                 "UPDATE movies SET imdb_id='0177789', actors=%s WHERE movie_id=3175",
                 ("|".join(f"Alex {i}" for i in range(1, 9)),),
+            )
+            cur.execute(
+                """INSERT INTO movies(movie_id,title,year,genre,director)
+                   VALUES (2571,'Matrix, The',1999,'Action','Sample')"""
             )
         server = make_server("127.0.0.1", 0, app, threaded=True)
         t = Thread(target=server.serve_forever, daemon=True)
