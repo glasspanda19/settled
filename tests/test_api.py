@@ -229,6 +229,7 @@ def test_movie_search_separators_single_letters_and_years(client, db):
         ("Blade Runner 2049", 2017), ("Blade Runner", 1982), ("1984", 1984),
         ("Spider Man Returns", 2018), ("Spider-Man: Homecoming", 2017),
         ("Godzilla 2000 (Gojira ni-sen mireniamu)", 1999), ("Godzilla Returns", 2000),
+        ("Schindler's List", 1993), ("Ocean’s Eleven", 2001),
     ]
     with db, db.cursor() as cur:
         cur.executemany(
@@ -248,7 +249,10 @@ def test_movie_search_separators_single_letters_and_years(client, db):
         assert search("Spider Man Homecoming") == [94010]
         assert set(search(" m ")) == {94002, 94003}
         assert search("M (1931)") == [94002]
-        assert search("The Lion King (1994)") == [94004]
+        for suffix in (" (1994)", "(1994)", "（1994）", " （ 1994 ）"):
+            assert search("The Lion King" + suffix) == [94004]
+        assert search("Schindler’s List") == [94013]
+        assert search("Ocean's Eleven(2001)") == [94014]
         assert search("The Lion King 2019") == [94005]
         assert search("The Lion King (2001)") == []
         assert search("Blade Runner 2049") == [94006]
@@ -259,7 +263,7 @@ def test_movie_search_separators_single_letters_and_years(client, db):
         assert search(" ") == search("%") == search("_") == []
     finally:
         with db, db.cursor() as cur:
-            cur.execute("DELETE FROM movies WHERE movie_id BETWEEN 94000 AND 94012")
+            cur.execute("DELETE FROM movies WHERE movie_id BETWEEN 94000 AND 94014")
 
 
 def test_people(client):
@@ -531,6 +535,7 @@ def test_room_remembers_manual_period_and_actor_origin(client):
         "manual_period": True,
         "manual_genres": True,
         "manual_tags": True,
+        "dismissed_actors": ["Skipped"],
         "people": [
             {"kind": "actor", "name": "Auto", "autofilled": True},
             {"kind": "actor", "name": "Manual"},
@@ -543,6 +548,15 @@ def test_room_remembers_manual_period_and_actor_origin(client):
     assert saved["manual_period"] is True
     assert saved["manual_genres"] is saved["manual_tags"] is True
     assert saved["people"] == answers["people"]
+    assert saved["dismissed_actors"] == ["Skipped"]
+
+
+def test_room_checks_dismissed_actors(client):
+    url = "/api/rooms/" + client.post("/api/rooms", json={"name": "Host"}).json["code"]
+    for invalid in ("Skipped", [None], [" "], ["x" * 161], ["x"] * 241):
+        survey = {"dismissed_actors": invalid}
+        response = client.post(url, json=dict(action="submit", round=1, survey=survey))
+        assert response.status_code == 400
 
 
 def test_room_conflict_and_recovery(client):

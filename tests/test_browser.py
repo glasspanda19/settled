@@ -91,6 +91,17 @@ def walkthrough(base, screens=None):
             editor.get_by_role("option", name="Alex 1 · actor", exact=True).click()
 
         like("The Matrix")
+        # Drag the overlapping thumbs slowly left. The untouched end stays put.
+        editor.locator(".range").evaluate("el => el.scrollIntoView({block:'center'})")
+        track = editor.get_by_label("End era").bounding_box()
+        left, step = track["x"] + 11, (track["width"] - 22) / 7
+        y = track["y"] + track["height"] / 2
+        editor.mouse.move(left + 4 * step, y)
+        editor.mouse.down()
+        editor.mouse.move(left + step, y, steps=24)
+        editor.mouse.up()
+        expect(editor.locator(".range-value")).to_have_text("Golden Age – 90s")
+        expect(editor.get_by_label("End era")).to_have_value("4")
         click(editor, "Clear auto-filled directors")
         click(editor, "✓ Action")
         editor.get_by_text("People & tags", exact=False).click()
@@ -134,6 +145,48 @@ def walkthrough(base, screens=None):
             editor.get_by_role("option", name=f"M · {year}", exact=True).click()
         click(editor, "M · 1951 ×")
         expect(editor.get_by_text("M · 1931 ×", exact=True)).to_be_visible()
+        editor.close()
+
+        # Dismiss a shared credit, save, and edit again with a same-year namesake.
+        editor = page(375, 844)
+        editor.goto(base)
+        editor.get_by_label("Your name").fill("Sam")
+        click(editor, "Create room")
+        field = editor.get_by_placeholder("Search a film")
+        like("The Matrix")
+        like("Galaxy Quest")
+        click(editor, "Clear auto-filled directors")
+        editor.get_by_text("People & tags", exact=False).click()
+        click(editor, "Alex 1 · actor ×")
+        field.fill("Twin（2001）")
+        twin = "Twin · 2001 · Drama · #97002"
+        expect(editor.get_by_role("option")).to_have_text(
+            ["Twin · 2001 · Sam Sample · #97001", twin]
+        )
+        editor.get_by_role("option", name=twin, exact=True).click()
+        expect(editor.get_by_text("Alex 1 · actor ×")).to_have_count(0)
+        click(editor, "Submit survey")
+        editor.get_by_role("button", name="Edit answers").wait_for()
+        editor.reload()
+        click(editor, "Edit answers")
+        expect(editor.get_by_text(twin + " ×", exact=True)).to_be_visible()
+        click(editor, twin + " ×")
+        editor.get_by_text("People & tags", exact=False).click()
+        expect(editor.get_by_text("Alex 1 · actor ×")).to_have_count(0)
+        choose_actor()
+        click(editor, "Galaxy Quest · 1999 ×")
+        expect(editor.get_by_text("Alex 1 · actor ×")).to_be_visible()
+        click(editor, "Alex 1 · actor ×")
+        click(editor, "The Matrix · 1999 ×")
+        click(editor, "Submit survey")
+        click(editor, "Find movies")
+        click(editor, "Load more results")
+        group = editor.get_by_role("group", name="Vote for " + twin, exact=True)
+        group.get_by_text("Upvote", exact=True).click()
+        click(editor, "Lock in " + twin)
+        expect(editor.locator(".winner h2")).to_have_text(twin)
+        click(editor, "Save rating")
+        expect(editor.locator(".winner")).to_contain_text("Saved 4★ for " + twin)
         editor.close()
 
         host = page(1366, 920)
@@ -236,7 +289,11 @@ def walkthrough(base, screens=None):
         click(host, "Unlock voting")
         guest.locator(".card button").first.wait_for()
         click(guest, "Load more results")
-        expect(host.locator(".card")).to_have_count(13)
+        expect(guest.locator(".card").nth(10)).to_be_focused()
+        expect(guest.locator(".card").nth(10)).to_be_in_viewport()
+        expect(host.locator(".card")).to_have_count(15)
+        expect(host.get_by_role("group", name="Vote for " + twin)).to_be_visible()
+        expect(host.locator(".decision button")).to_be_in_viewport()
         expect(host.get_by_text("Net votes +2")).to_be_visible()
         host.locator(".decision button").click()
         guest.get_by_text("Saved 5★", exact=False).wait_for()
@@ -283,7 +340,9 @@ def test_browser():
                 """INSERT INTO movies(movie_id,title,year,genre,director,actors,tags)
                    VALUES (2571,'Matrix, The',1999,'Action','Sample','Alex 1','adventure'),
                           (1260,'M',1931,'Drama',NULL,NULL,NULL),
-                          (82015,'M',1951,'Drama',NULL,NULL,NULL)"""
+                          (82015,'M',1951,'Drama',NULL,NULL,NULL),
+                          (97001,'Twin',2001,'Drama','Sam Sample',NULL,NULL),
+                          (97002,'Twin',2001,'Drama',NULL,NULL,NULL)"""
             )
         server = make_server("127.0.0.1", 0, app, threaded=True)
         t = Thread(target=server.serve_forever, daemon=True)
