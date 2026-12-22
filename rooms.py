@@ -61,6 +61,9 @@ def validate_survey(raw):
         clean[key] = list(dict.fromkeys(value.strip() for value in values))
     if set(clean["eras"]) - ERA_IDS:
         raise Problem("Choose a listed release period.")
+    # An explicit full span and an untouched slider both have null bounds.
+    if raw.get("manual_period") is True:
+        clean["manual_period"] = True
     for key in ("year_min", "year_max"):
         value = raw.get(key)
         if value is None:
@@ -95,7 +98,7 @@ def validate_survey(raw):
         ):
             raise Problem("Choose an actor or director from the list.")
         person = {"name": p["name"], "kind": p["kind"]}
-        if p["kind"] == "director" and p.get("autofilled") is True:
+        if p.get("autofilled") is True:
             person["autofilled"] = True
         clean["people"].append(person)
     if raw.get("skip_auto_directors") is True:

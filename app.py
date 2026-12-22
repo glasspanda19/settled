@@ -11,6 +11,7 @@ import secrets
 import time
 import unicodedata
 from contextlib import closing, contextmanager
+from itertools import islice
 from pathlib import Path
 
 import psycopg2
@@ -1003,36 +1004,50 @@ def movies():
     article = re.fullmatch(r"(the|an|a) (.+)", literal, re.IGNORECASE)
     if article:
         word, rest = article.groups()
-        # A parenthesized alternate title follows the article in MovieLens.
-        base, opening, alias = rest.partition(" (")
-        stored = f"{base}, {word}{opening}{alias}"
-        exact.append(stored)
-        alternate_prefixes = (
-            [stored + "%"] if opening else [f"{rest}%, {word}", f"{rest}%, {word} (%"]
-        )
+        # Parentheses can be part of the title before the article, or an
+        # alternate title after it. Also handle partially typed parentheses.
+        exact.append(f"{rest}, {word}")
+        alternate_prefixes = [f"{rest}%, {word}", f"{rest}%, {word} (%"]
+        # Bound the number of patterns for pasted text with many parentheses.
+        for match in islice(re.finditer(r" \(", rest), 5):
+            i = match.start()
+            stored = f"{rest[:i]}, {word}{rest[i:]}"
+            exact.append(stored)
+            alternate_prefixes.append(stored + "%")
     else:
         exact.extend(f"{literal}, {word}" for word in ("The", "A", "An"))
     with transaction() as cur:
         cur.execute(
             """
-            SELECT movie_id, title, year, genre, director, actors, tags
-            FROM movies
-            WHERE title ILIKE ANY (%s)
-            ORDER BY
-              CASE WHEN title ILIKE ANY (%s) THEN 0
-                   WHEN title ILIKE ANY (%s) THEN 1 ELSE 2 END,
+            SELECT movie_id, title, year, genre, director, actors, tags,
+                   lookup ILIKE ANY (%s) AS exact_title
+            FROM (
+                SELECT movies.*,
+                       CASE WHEN strpos(title, '  ') > 0 OR strpos(title, chr(9)) > 0
+                                  OR strpos(title, chr(160)) > 0
+                            THEN regexp_replace(replace(title, chr(160), ' '),
+                                                '[[:space:]]+', ' ', 'g')
+                            ELSE title END AS lookup
+                FROM movies
+            ) AS catalog
+            WHERE lookup ILIKE ANY (%s)
+            ORDER BY exact_title DESC, lookup ILIKE ANY (%s) DESC,
               COALESCE(external_count, 0) DESC,
               length(title), title, movie_id
-            LIMIT 8
+            LIMIT 20
             """,
             (
-                [f"%{literal}%", *alternate_prefixes],
                 exact,
+                [f"%{literal}%", *alternate_prefixes],
                 [f"{literal}%", *alternate_prefixes],
             ),
         )
         found = []
-        for movie_id, title, year, genre, director, actors, tags in cur:
+        for movie_id, title, year, genre, director, actors, tags, exact_title in cur:
+            # Keep the usual eight suggestions, plus exact namesakes such as
+            # distinct releases of The Box that would otherwise be hidden.
+            if len(found) >= 8 and not exact_title:
+                break
             found.append(
                 dict(
                     movie_id=movie_id,
