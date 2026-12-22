@@ -61,12 +61,17 @@ function People({ values, set }) {
     };
   }, [query, retry]);
   const select = (p) => {
-    if (values.length >= 20) {
+    const existing = values.find((i) => i.name === p.name && i.kind === p.kind);
+    if (existing) {
+      // Explicitly choosing a suggested person makes that choice manual.
+      if (existing.autofilled)
+        set(values.map((item) => (item === existing ? p : item)));
+    } else if (values.length >= 20) {
       note("Choose up to 20 favorites.");
       return;
-    }
-    if (!values.some((i) => i.name === p.name && i.kind === p.kind))
+    } else {
       set([...values, p]);
+    }
     search("");
   };
   return (
@@ -347,7 +352,7 @@ function suggestionsFrom(films, eras, skipDirectors) {
   for (const name of sharedNames(films, "actors")) {
     if (people.length >= 20) break;
     if (!people.some((person) => person.name === name && person.kind === "actor"))
-      people.push({ name, kind: "actor" });
+      people.push({ name, kind: "actor", autofilled: true });
   }
   const tags = sharedNames(films, "tags").slice(0, 20);
   let year_min = null;
@@ -392,9 +397,12 @@ function applyLiked(profile, liked, eras, host) {
   if (!profile.people?.length || samePeople(profile.people, previous.people)) {
     values.people = next.people;
   } else {
-    // Preserve manual picks, but don't leave a director from a removed film.
+    // A manual choice can have the same name as a shared credit. Only
+    // discard suggestions that lost their source when the liked films changed.
     values.people = profile.people.filter(
-      (p) => !autoDirector(p) || liked.some((film) => film.director === p.name),
+      (p) =>
+        !p.autofilled ||
+        next.people.some((q) => q.kind === p.kind && q.name === p.name),
     );
   }
   if (!liked.length) values.skip_auto_directors = false;
@@ -402,6 +410,7 @@ function applyLiked(profile, liked, eras, host) {
     values.tags = next.tags;
   if (
     host &&
+    !profile.manual_period &&
     ((profile.year_min == null && profile.year_max == null) ||
       (profile.year_min === previous.year_min &&
         profile.year_max === previous.year_max))
@@ -657,6 +666,7 @@ export function Period({ eras, value, change }) {
     const to = Math.max(nextStart, nextEnd);
     const any = from === 0 && to === last;
     change({
+      manual_period: true,
       eras: any ? [] : eras.slice(from, to + 1).map((era) => era.id),
       year_min: any ? null : eras[from].start,
       year_max: any ? null : eras[to].end,
