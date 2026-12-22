@@ -1017,6 +1017,7 @@ TITLE_SPACES = str.maketrans(dict.fromkeys(TITLE_SEPARATORS, " "))
 TITLE_PUNCTUATION = "’‘ʼ＇（）"
 TITLE_ASCII = "''''()"
 TITLE_TRANSLATION = str.maketrans(TITLE_PUNCTUATION, TITLE_ASCII)
+LATIN_MARKS = "([A-Za-z])[\u0300-\u036f]+"
 
 
 def movie_matches(cur, query, year=None):
@@ -1024,12 +1025,16 @@ def movie_matches(cur, query, year=None):
     if not query:
         return []
     single = len(query) == 1
+    if not single:
+        query = re.sub(LATIN_MARKS, r"\1", unicodedata.normalize("NFD", query))
     # MovieLens stores "Matrix, The". Match the display order during typing,
     # and rank the full title ahead of popular sequels before applying LIMIT.
     literal = re.sub(r"([\\%_])", r"\\\1", query)
     alternate_prefixes = []
     exact = [literal]
-    article = re.fullmatch(r"(the|an|a) (.+)", literal, re.IGNORECASE)
+    article = re.fullmatch(
+        r"(the|an|a|les|le|la|los|las|el|il|der|die|das) (.+)", literal, re.IGNORECASE
+    )
     if article:
         word, rest = article.groups()
         # Parentheses can be part of the title before the article, or an
@@ -1054,7 +1059,10 @@ def movie_matches(cur, query, year=None):
                lookup ILIKE ANY (%s) AS exact_title
         FROM (
             SELECT movies.*, btrim(regexp_replace(
-                CASE WHEN %s THEN translate(title, %s, %s) ELSE title END,
+                CASE WHEN octet_length(title) = length(title) THEN title
+                     WHEN %s THEN translate(title, %s, %s)
+                     ELSE regexp_replace(normalize(translate(title, %s, %s), NFD),
+                                         %s, %s, 'g') END,
                 %s, ' ', 'g')) AS lookup
             FROM movies WHERE (%s IS NULL OR year = %s)
                          AND (NOT %s OR length(title) = 1)
@@ -1066,7 +1074,8 @@ def movie_matches(cur, query, year=None):
         LIMIT 20
         """,
         (
-            exact, any(c in query for c in "'()"), TITLE_PUNCTUATION, TITLE_ASCII,
+            exact, single, TITLE_PUNCTUATION, TITLE_ASCII,
+            TITLE_PUNCTUATION, TITLE_ASCII, LATIN_MARKS, r"\1",
             spaces, year, year, single, contains, [f"{literal}%", *alternate_prefixes],
         ),
     )

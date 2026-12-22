@@ -104,14 +104,15 @@ def validate_survey(raw):
         clean["people"].append(person)
     if raw.get("skip_auto_directors") is True:
         clean["skip_auto_directors"] = True
-    # The survey retains up to 12 actor credits for each of 20 liked films.
-    dismissed = items("dismissed_actors", 240)
-    if dismissed:
+    # Each of 20 liked films can supply 12 actors and one director.
+    for key, limit in (("dismissed_actors", 240), ("dismissed_directors", 20)):
+        dismissed = items(key, limit)
         if any(
             not isinstance(n, str) or not n.strip() or len(n) > 160 for n in dismissed
         ):
-            raise Problem("Check the dismissed actors.")
-        clean["dismissed_actors"] = list(dict.fromkeys(n.strip() for n in dismissed))
+            raise Problem("Check the dismissed names.")
+        if dismissed:
+            clean[key] = list(dict.fromkeys(n.strip() for n in dismissed))
     clean["anchors"] = []
     for a in items("anchors", 20):
         if (
@@ -220,6 +221,7 @@ def public(code, state):
             isHost=me == people[0],
             me=me["id"],
             survey=me["survey"],
+            survey_version=me.get("survey_version", 0),
             votes=me["votes"],
             members=[
                 dict(name=p["name"], id=p["id"], ready=p["ready"]) for p in people
@@ -247,6 +249,7 @@ def public(code, state):
 def reopen(state):
     state.pop("final_totals", None)
     state.pop("director_options", None)
+    state.pop("empty_reason", None)
     state.update(phase="survey", suggestions=[], locked=None, eligible=None, more=False)
     state["round"] += 1
     for person in state["members"]:
@@ -281,6 +284,15 @@ def act(cur, state, data, recommend, guest_id):
     if data.get("round") != state["round"]:
         raise Problem("The room changed. Refresh and try again.", 409)
     phase = state["phase"]
+    # Only this member's saved answers invalidate their other open tabs.
+    revision = me.get("survey_version", 0)
+    if action in ("submit", "edit") and phase == "survey":
+        if data.get("survey_version", revision) != revision or (
+            action == "submit" and me["ready"]
+        ):
+            raise Problem(
+                "Answers changed in another tab. Review them before editing.", 409
+            )
     if action == "close":
         return "delete"
     if action == "reopen":
@@ -313,6 +325,7 @@ def act(cur, state, data, recommend, guest_id):
         if len(survey["history"]) > 2000:
             raise Problem("Use up to 2,000 matched ratings in a shared room.")
         me["survey"] = survey
+        me["survey_version"] = revision + 1
         me["ready"] = True
         state["eligible"] = None
     elif action == "generate" and phase == "survey":
@@ -327,13 +340,30 @@ def act(cur, state, data, recommend, guest_id):
         ]
         result = recommend(cur, work, people[0]["survey"])
         state.update(result)
+        # A full list of near matches can hide a direct Want/Veto conflict.
+        if result["eligible"] == 0 and result["suggestions"]:
+            surveys = [p["survey"] for p in people]
+            vetoes = {g for s in surveys for g in s.get("veto_genres", [])}
+            if any(
+                s.get("top_genres") and set(s["top_genres"]) <= vetoes for s in surveys
+            ):
+                state["empty_reason"] = (
+                    "One viewer’s preferred genres were all vetoed. "
+                    "The host can reopen the survey so the group can adjust a Want or Veto."
+                )
         state["round"] += 1
         if result["suggestions"]:
             state["phase"] = "vote"
     elif action == "more" and phase == "vote":
+        current = len(state["suggestions"])
+        shown = data.get("shown", current)
+        if type(shown) is not int or not 0 < shown <= current:
+            raise Problem("Check the displayed film count.")
+        if shown < current:
+            # Another viewer already loaded this page while we waited for the lock.
+            return "unchanged"
         if not state.get("more"):
             raise Problem("No more films to show.")
-        current = len(state["suggestions"])
         work = [
             dict(
                 id=p["id"], name=p["name"], survey=p["survey"],
@@ -408,7 +438,10 @@ def register_rooms(app, transaction, payload, recommend, guest_id):
                 raise Problem("This room has expired or was closed.", 404)
             state = row[0]
             if write:
-                if act(cur, state, payload(), recommend, guest_id) == "delete":
+                outcome = act(cur, state, payload(), recommend, guest_id)
+                if outcome == "unchanged":
+                    return public(code, state)
+                if outcome == "delete":
                     cur.execute("DELETE FROM watch_rooms WHERE code=%s", (code,))
                     return jsonify(closed=True)
                 state["version"] += 1
